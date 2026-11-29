@@ -636,6 +636,10 @@ test('slicePolicyCheck: a console slice without a CONSOLE-REASON is refused and 
   assert.deepEqual([a.addLabels, a.removeLabels], [['needs-replan'], ['console-work', 'status:planned']]);
   assert.match(a.comment, /<!-- slice-check: console-no-reason -->/);
   assert.match(a.comment, /`QA: qa\/<script> \[args\]`/);
+  // #293: an import from another org repo is a Source: line, not console work (blackjack#199); the lead names
+  // rule 1d3, which is the one that applies to it (#463 rev-2).
+  assert.match(a.comment, /`Source:` line naming the repo and commit \(planner rule 1d3\)/);
+  assert.match(a.comment, /re-slice it \(planner rules 1d2, 1d3 and 1e\)/);
   assert.doesNotMatch(a.comment, /@/, 'no @-mention of the owner');
   const again = G.sliceCheckActions(c, { labels: ['needs-replan'], comments: [{ user: { login: 'github-actions[bot]' }, body: a.comment }] });
   assert.deepEqual([again.addLabels, again.removeLabels, again.comment], [[], [], null]);
@@ -658,6 +662,30 @@ test('slicePolicyCheck: a console slice without a CONSOLE-REASON is refused and 
   // the console itself, however it is written, still is one
   assert.equal(G.slicePolicyCheck('Files: `a.js`\nImplementer: human (console)\n').consoleNoReason, true);
   assert.equal(G.slicePolicyCheck('Files: `a.js`\nImplementer: Console\n').consoleNoReason, true);
+  // agent-team-template#376: a reason in parentheses or after "because" isn't the implementer either
+  const paren = 'Files: `a.ts`\nImplementer: impl:claude (not console work)\n';
+  assert.equal(G.slicePolicyCheck(paren).consoleNoReason, false);
+  assert.equal(G.sliceCheckResult(G.slicePolicyCheck(paren)), 'ok=true');
+  const because = "Files: `a.ts`\nImplementer: impl:claude because the console can't run Playwright\n";
+  assert.equal(G.slicePolicyCheck(because).consoleNoReason, false);
+  assert.equal(G.sliceCheckResult(G.slicePolicyCheck(because)), 'ok=true');
+  assert.equal(G.slicePolicyCheck('Files: `a.ts`\nImplementer: impl:local console logging only\n').consoleNoReason, false);
+  assert.equal(G.slicePolicyCheck('Files: `a.ts`\nImplementer: `impl:claude` (Tier 2 path, not console work)\n').consoleNoReason, false);
+  assert.equal(G.slicePolicyCheck('Files: `a.ts`\nImplementer: _impl:claude_ (needs no human)\n').consoleNoReason, false);
+  // the console still is one in backticks, bold or italic, and `human` is the console's
+  assert.equal(G.slicePolicyCheck('Files: `a.js`\nImplementer: `console` because it needs Chrome\n').consoleNoReason, true);
+  assert.equal(G.slicePolicyCheck('Files: `a.js`\n**Implementer:** **console**\n').consoleNoReason, true);
+  assert.equal(G.slicePolicyCheck('Files: `a.js`\nImplementer: _console_\n').consoleNoReason, true);
+  assert.equal(G.slicePolicyCheck('Files: `a.js`\n_Implementer:_ _console_\n').consoleNoReason, true);
+  assert.equal(G.slicePolicyCheck('Files: `a.js`\nImplementer: console-only\n').consoleNoReason, true);
+  assert.equal(G.slicePolicyCheck('Files: `a.js`\nImplementer: human\n').consoleNoReason, true);
+  assert.equal(G.slicePolicyCheck('Files: `a.js`\nImplementer: human (console)\nCONSOLE-REASON: pc\n').consoleNoReason, false);
+  // a first word that isn't an implementer falls back to reading the implementer text (reviewer on #493)
+  const theConsole = 'Files: `a.js`\nImplementer: the console (needs Chrome)\n';
+  assert.equal(G.slicePolicyCheck(theConsole).consoleNoReason, true);
+  assert.match(G.sliceCheckResult(G.slicePolicyCheck(theConsole)), /reason=console-no-reason/);
+  assert.equal(G.slicePolicyCheck('Files: `a.js`\nImplementer: Delmar (console)\n').consoleNoReason, true);
+  assert.equal(G.slicePolicyCheck('Files: `a.js`\nImplementer: TBD. Reason: not console work\n').consoleNoReason, false);
   // a policy path still wins: team files are team work whatever the Implementer line says
   assert.match(G.sliceCheckResult(G.slicePolicyCheck('Files: `evals/x.md`\nImplementer: console')), /reason=policy/);
   assert.deepEqual(G.SLICE_CONSOLE_REASONS, ['pc', 'identity', 'private-data', 'stuck']);
@@ -1124,15 +1152,15 @@ test('withRetry: a 504 then 201 succeeds; a 4xx and a merge are never retried (S
   const run = async (codes, method, url) => {
     let calls = 0; const slept = [];
     const res = await G.withRetry(async () => ({ status: codes[Math.min(calls++, codes.length - 1)] }),
-      { method, url, sleep: async (ms) => { slept.push(ms); } });
+      { method, url, random: () => 1, sleep: async (ms) => { slept.push(ms); } });
     return { status: res.status, calls, slept };
   };
   const st = '/repos/o/r/statuses/' + 'a'.repeat(40);
-  assert.deepEqual(await run([504, 201], 'POST', st), { status: 201, calls: 2, slept: [1000] });
+  assert.deepEqual(await run([504, 201], 'POST', st), { status: 201, calls: 2, slept: [2000] });
   assert.deepEqual(await run([422], 'POST', st), { status: 422, calls: 1, slept: [] }, 'a 4xx is final');
   assert.deepEqual(await run([404, 200], 'GET', '/repos/o/r/pulls/1'), { status: 404, calls: 1, slept: [] });
   assert.deepEqual(await run([502, 503, 504, 504, 200], 'GET', '/repos/o/r/pulls/1'),
-    { status: 504, calls: 4, slept: [1000, 2000, 4000] }, 'three retries, then the last response');
+    { status: 504, calls: 4, slept: [2000, 4000, 8000] }, 'three retries, then the last response');
   assert.deepEqual(await run([504, 200], 'PUT', '/repos/o/r/pulls/1/merge'), { status: 504, calls: 1, slept: [] }, 'never a merge');
   assert.deepEqual(await run([504, 200], 'PUT', '/repos/o/r/pulls/1/update-branch'), { status: 504, calls: 1, slept: [] });
   assert.deepEqual(await run([504, 201], 'POST', '/repos/o/r/issues/1/comments'), { status: 504, calls: 1, slept: [] }, 'a comment could post twice');
@@ -1347,7 +1375,7 @@ test('REQ-COORD-10: a Source: line names an allowed org repo and a commit (black
   assert.deepEqual(G.sourceLine('Files: extension/\nSource: botversusbot.com@984883c', ['botversusbot.com']), { repo: 'botversusbot.com', sha: '984883c' });
   assert.deepEqual(G.sourceLine('Source: ClawWorks-Ireland/BotVersusBot.com@984883c', ['botversusbot.com']), { repo: 'botversusbot.com', sha: '984883c' });
   assert.equal(G.sourceLine('no line', ['x']), null);
-  assert.match(G.sourceLine('Source: finance-insights@984883c', ['botversusbot.com']).error, /source_repos/);
+  assert.match(G.sourceLine('Source: finance-insights@984883c', ['botversusbot.com']).error, /source_repos.*`team-improve`/);
   assert.match(G.sourceLine('Source: other-org/x@984883c', ['x']).error, /needs <repo>@<sha>/);
   assert.match(G.sourceLine('Source: botversusbot.com@main', ['botversusbot.com']).error, /needs <repo>@<sha>/);
   assert.match(G.sourceLine('Source: ..@984883c', ['..']).error, /needs <repo>@<sha>/);
@@ -1365,4 +1393,149 @@ test('#337 follow-up: Delmar\'s change request starts one fix round, with his wo
   assert.ok(G.ownerChangesPlan({ pr, reviews: [rv(2, 'CHANGES_REQUESTED')], comments: [{ user: { login: 'mallory' }, body: G.OWNER_CHANGES_MARKER(2) }] }), 'a look-alike marker cannot stop his change request');
   assert.deepEqual(G.ownerChangesPlan({ pr: { ...pr, body: 'Re-render' }, reviews: [rv(2, 'CHANGES_REQUESTED')] }), { reviewId: 2, noSlice: true });
   assert.equal(G.ownerChangesPlan({ pr: { ...pr, state: 'closed' }, reviews: [rv(2, 'CHANGES_REQUESTED')] }), null);
+});
+
+test('withRetry: exponential backoff with jitter rides out a wifi drop; a merge still never retries (2026-11-27)', async () => {
+  const slept = [];
+  let n = 0;
+  const top = () => 1;   // the top of each jitter range, so the waits are exact
+  const res = await G.withRetry(async () => { if (n++ < 7) throw new TypeError('fetch failed'); return { status: 200 }; },
+    { method: 'GET', url: '/x', random: top, sleep: async (ms) => { slept.push(ms); } });
+  assert.equal(res.status, 200, 'seven drops in a row, then through');
+  assert.deepEqual(slept, [2000, 4000, 8000, 16000, 32000, 60000, 60000], 'exponential from 2 s, capped at 60 s');
+  const bottom = [];
+  await assert.rejects(G.withRetry(async () => { throw new TypeError('fetch failed'); }, { method: 'GET', url: '/x', random: () => 0, sleep: async (ms) => { bottom.push(ms); } }), /fetch failed/);
+  assert.ok(bottom.reduce((a, b) => a + b, 0) >= 90000, 'even at the bottom of the jitter, longer than a typical drop');
+  const five = [];
+  await G.withRetry(async () => ({ status: 503 }), { method: 'GET', url: '/x', random: top, sleep: async (ms) => { five.push(ms); } });
+  assert.deepEqual(five, [2000, 4000, 8000], 'a 5xx gets a few seconds, not minutes');
+  let m = 0;
+  await assert.rejects(G.withRetry(async () => { m++; throw new TypeError('fetch failed'); }, { method: 'PUT', url: '/repos/o/r/pulls/1/merge', sleep: async () => {} }), /fetch failed/);
+  assert.equal(m, 1, 'a merge is never retried, even on a drop');
+});
+
+test('withRetrySync: a git fetch or push that hits a wifi drop is retried; a refusal is not (REQ-OPS-21)', () => {
+  const err = (stderr) => Object.assign(new Error('Command failed: git push'), { stderr });
+  let n = 0;
+  const waits = [];
+  assert.equal(G.withRetrySync(() => { if (++n < 3) throw err('fatal: unable to access \'https://github.com/o/r.git/\': Could not resolve host: github.com'); return 'pushed'; },
+    { random: () => 1, sleep: (ms) => waits.push(ms), log: () => {} }), 'pushed');
+  assert.deepEqual(waits, [2000, 4000], 'the team\'s exponential backoff');
+  n = 0;
+  assert.throws(() => G.withRetrySync(() => { n++; throw err(' ! [rejected]        main -> main (non-fast-forward)'); }, { sleep: () => {}, log: () => {} }), /git push/);
+  assert.equal(n, 1, 'a real refusal fails at once');
+  n = 0;
+  assert.throws(() => G.withRetrySync(() => { n++; throw err('fatal: the remote end hung up unexpectedly'); }, { sleep: () => {}, log: () => {} }));
+  assert.equal(n, 8, '7 retries on a drop, then it gives up');
+});
+
+test('withRetry: a 429 and a 500 are retried too, as REQ-OPS-21 says (#649 review)', async () => {
+  for (const code of [429, 500]) {
+    let calls = 0;
+    const res = await G.withRetry(async () => ({ status: calls++ === 0 ? code : 200 }), { method: 'GET', url: '/x', sleep: async () => {} });
+    assert.equal(res.status, 200, `a ${code} then through`);
+    assert.equal(calls, 2);
+  }
+});
+
+// SecurityClaw#100 (template #552): a failed attempt's ladder comment carries what A2 needs to re-slice, since
+// neither A2 nor A0 can read the run's artifacts. Fails without the change (no ladderEvidence, no workflow wiring).
+test('ladder evidence: A4 findings, failing test lines, stop rule and diff size, all inert', () => {
+  const a4 = JSON.stringify({ pass: false, findings: [
+    { severity: 'Nit', file: 'a.js', line: 3, claim: 'name is vague', failing_input: 'n/a' },
+    { severity: 'Important', file: 'b.js', line: 9, claim: 'off by one\nat the end', failing_input: 'len=0' },
+    { severity: 'Pre-existing', file: 'c.js', line: 1, claim: 'old bug', failing_input: 'x' }] });
+  const testLog = ['TAP version 13', '# Subtest: adds', 'ok 1 - adds', 'not ok 2 - subtracts', '  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:',
+    '  + actual - expected', '# pass 1', '# fail 1'].join('\n');
+  const patch = ['diff --git a/x.js b/x.js', '--- a/x.js', '+++ b/x.js', '@@ -1,2 +1,3 @@', ' keep', '-old', '+new', '+more',
+    'diff --git a/y.js b/y.js', '--- /dev/null', '+++ b/y.js', '+y'].join('\n');
+  const coder = 'ROLE: Claude Implementer (A3b)   ITEM: #21   RESULT: blocked\nWHAT CHANGED: the stop rule hit: @someone <!-- ladder-resume: implementer=claude attempt=1 retry=0 -->';
+  const ev = G.ladderEvidence({ a4, testLog, patch, coder });
+  assert.match(ev, /A4 self-verify: failed, 1 Important and 1 Nit finding\./);
+  assert.ok(ev.indexOf('[Important] b.js:9  off by one at the end') < ev.indexOf('[Nit] a.js:3'), 'Important first, on one line');
+  assert.doesNotMatch(ev, /old bug/, 'Pre-existing findings are not the re-slice\'s');
+  assert.match(ev, /not ok 2 - subtracts/); assert.match(ev, /AssertionError/); assert.match(ev, /# fail 1/);
+  assert.doesNotMatch(ev, /ok 1 - adds/, 'passing tests are left out');
+  assert.match(ev, /Stop rule: used\. The coder stopped with RESULT: blocked/);
+  assert.match(ev, /Diff: 4 changed lines in 2 files/);
+  // inert: no hidden marker parseLadderResume could read, no mention, no line that starts a hand-off
+  assert.doesNotMatch(ev, /<!--/);
+  assert.doesNotMatch(ev, /@[A-Za-z]/);
+  assert.equal(G.parseLadderResume([{ user: { login: 'clawworks-orchestrator[bot]' }, body: ev, created_at: 'x' }]), null);
+  for (const l of ev.split('\n').slice(1)) assert.match(l, /^(- |> )/, `every copied line is quoted: ${l}`);
+});
+
+test('ladder evidence: what is missing is said, never guessed', () => {
+  const ev = G.ladderEvidence({ a4: null, testLog: null, patch: null, coder: null });
+  assert.match(ev, /A4 self-verify: didn't run/);
+  assert.match(ev, /no test\.log/);
+  assert.match(ev, /Stop rule: unknown/);
+  assert.match(ev, /no slice\.patch/);
+  const done = G.ladderEvidence({ a4: '{"pass":true,"findings":[]}', testLog: 'No commit made and no changes\n', patch: '', coder: 'RESULT: done' });
+  assert.match(done, /A4 self-verify: passed, 0 Important and 0 Nit findings/);
+  assert.match(done, /No commit made and no changes/, 'a log with no failure lines shows its last lines');
+  assert.match(done, /Stop rule: not used \(the coder's final message says RESULT: done\)/);
+  assert.match(done, /Diff: 0 changed lines in 0 files/);
+});
+
+test('ladder evidence: a fence can\'t be closed from inside, and long text is cut', () => {
+  const b = G.evidenceBlock('a ```` b\n' + 'x'.repeat(5000));
+  const lines = b.split('\n');
+  assert.equal(lines[0], '> `````'); assert.equal(lines[lines.length - 1], '> `````');
+  assert.match(b, /cut at 3500 characters/);
+  assert.ok(b.length < 3700);
+});
+
+test('implement.yml: the ladder comment carries the attempt\'s evidence; A4 never gets the coder\'s message (SecurityClaw#100)', () => {
+  const wf = fs.readFileSync(path.join(__dirname, '..', '..', '.github', 'workflows', 'implement.yml'), 'utf8');
+  const ladder = wf.slice(wf.indexOf('\n  ladder:'), wf.indexOf('\n  throttle:'));
+  for (const n of ['attempt', 'coder', 'self-verify']) assert.match(ladder, new RegExp(`name: ${n}, path: ev/`), `ladder downloads ${n}`);
+  assert.match(ladder, /EV=\$\(node scripts\/gates\/gate\.js ladder-evidence --dir ev\)/);
+  assert.match(ladder, /NEXT: %s\\n\\n%s' .*"\$NEXTROLE" "\$EV"/);
+  assert.equal((wf.match(/name: coder, path: coder\.txt/g) || []).length, 2, 'both coders save their final message');
+  const verify = wf.slice(wf.indexOf('\n  verify:'), wf.indexOf('\n  publish:'));
+  assert.doesNotMatch(verify, /name: coder\b/, 'A4 has no context from the implementer (REQ-ROLE-2)');
+  assert.doesNotMatch(wf, /name: attempt, path: "[^"]*coder\.txt/, 'coder.txt is not in the attempt artifact A4 downloads');
+});
+
+test('gate.js ladder-evidence reads the downloaded artifacts with no token (SecurityClaw#100)', (t) => {
+  const os = require('os'); const { execFileSync } = require('child_process');
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'ladder-ev-'));
+  t.after(() => fs.rmSync(d, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(d, 'attempt')); fs.mkdirSync(path.join(d, 'self-verify'));
+  fs.writeFileSync(path.join(d, 'attempt', 'test.log'), 'not ok 1 - parses\n');
+  fs.writeFileSync(path.join(d, 'attempt', 'coder.txt'), 'RESULT: blocked\n');
+  fs.writeFileSync(path.join(d, 'self-verify', 'a4.json'), '{"pass":false,"findings":[{"severity":"Important","file":"x.js","line":2,"claim":"wrong","failing_input":"1"}]}');
+  const env = { ...process.env }; delete env.GITHUB_TOKEN; delete env.GH_TOKEN;
+  const out = execFileSync(process.execPath, [path.join(__dirname, 'gate.js'), 'ladder-evidence', '--dir', d], { env, encoding: 'utf8' });
+  assert.match(out, /\[Important\] x\.js:2  wrong/);
+  assert.match(out, /not ok 1 - parses/);
+  assert.match(out, /Stop rule: used/);
+  assert.match(out, /no slice\.patch/);
+});
+
+test('a retry log never prints the error text, which can carry the job token (A7 sec-1 on home-automation#54)', async () => {
+  // A failed gitNet call's message starts with its command line, auth header included. The runner masks the whole
+  // secret, not a slice of it, and the old log printed the first 120 characters.
+  const hdr = 'AUTHORIZATION: basic eC1hY2Nlc3MtdG9rZW46Z2hzX1NFQ1JFVFRPS0VO';
+  const boom = () => Object.assign(new Error(`Command failed: git -c http.https://github.com/.extraheader=${hdr} fetch origin main`),
+    { stderr: 'fatal: unable to access \'https://github.com/o/r.git/\': Could not resolve host: github.com' });
+  const logs = [];
+  let n = 0;
+  G.withRetrySync(() => { if (++n < 2) throw boom(); return 'ok'; }, { sleep: () => {}, log: (m) => logs.push(m) });
+  assert.equal(logs.length, 1);
+  assert.doesNotMatch(logs[0], /basic|eC1hY2Nlc3M|extraheader/i);
+  assert.match(logs[0], /Could not resolve host/i, 'it still says what dropped');
+  const wl = [];
+  let m = 0;
+  await G.withRetry(async () => { if (++m < 2) throw Object.assign(new TypeError(`fetch failed ${hdr}`), { cause: { code: 'ENOTFOUND' } }); return { status: 200 }; },
+    { method: 'GET', url: '/repos/o/r', sleep: async () => {}, log: (x) => wl.push(x) });
+  assert.doesNotMatch(wl.join('\n'), /basic|eC1hY2Nlc3M/i);
+  const e = G.scrubAuth(boom());
+  assert.doesNotMatch(`${e.message} ${e.stack}`, /eC1hY2Nlc3M/);
+  assert.match(e.message, /AUTHORIZATION: basic \[REDACTED\]/);
+  const gate = require('fs').readFileSync(require('path').join(__dirname, 'gate.js'), 'utf8');
+  assert.match(gate, /catch \(e\) \{ throw G\.scrubAuth\(e\); \}/, 'gitNet scrubs what it rethrows');
+  const lib = require('fs').readFileSync(require('path').join(__dirname, 'lib.js'), 'utf8');
+  assert.doesNotMatch(lib, /log\([^\n]*(message|text)[^\n]*\.slice\(/, 'no log line prints a slice of an error');
 });

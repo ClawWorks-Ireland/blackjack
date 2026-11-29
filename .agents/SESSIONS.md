@@ -43,6 +43,8 @@ End an issue you open for him with `_(Opened by the console on Delmar's instruct
 
 **On the Air (or any machine other than the PC)**, the console App's keys aren't there: they live only on the PC. Use his own `gh` login and add no markers. You are his own session, so what you post counts as his, which is why you still post only what he tells you to in this session.
 
+**Ask him to approve a PR only once its reviews have finished:** every check has a result except the ones that wait for his approval itself, `tier-approval` and, on a Tier 2 PR, `tier2-cooling` (it starts when he approves). Read them with `gh pr checks <n>`, which the console App can do on the PC. Then give him the PR's URL, so he has nothing to look up. An ask while reviews still run can come back with a finding, and then costs him a second approval (2026-11-28, finance-insights#78).
+
 On either machine, three things count only from his own login, so use it for them only when he says so in this session, for that action:
 
 - adding `spec-approved` to an issue;
