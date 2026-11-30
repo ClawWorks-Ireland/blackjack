@@ -771,6 +771,33 @@ test('metrics record which tools were refused, by name only (team v2.18.1)', () 
   assert.ok(!JSON.stringify(G.deniedTools([{ tool_name: 'Bash', tool_input: { command: 'gh api -H "Authorization: token SECRET" x' } }])).includes('SECRET'));
 });
 
+test('a refused Read, Grep or Glob outside the run\'s cwd is counted as <tool>(outside), never by its path (#511)', () => {
+  const exec = JSON.stringify([{ type: 'system', subtype: 'init', cwd: '/w/proj' }, { type: 'result', subtype: 'success', permission_denials: [
+    { tool_name: 'Grep', tool_input: { pattern: 'x', path: '/opt/secret-dir' } },
+    { tool_name: 'Grep', tool_input: { pattern: 'x', path: '/w/proj/source' } },
+    { tool_name: 'Grep', tool_input: { pattern: 'x', path: 'engine' } },
+    { tool_name: 'Read', tool_input: { file_path: '/w/project2/a.js' } },
+    { tool_name: 'Glob', tool_input: { pattern: '/tmp/**/*.js' } },
+    { tool_name: 'Glob', tool_input: { pattern: '**/*.js' } },
+  ] }]);
+  const r = G.metricsRecord(exec, { role: 'implement' });
+  assert.deepEqual(r.denied, { 'Grep(outside)': 1, Grep: 2, 'Read(outside)': 1, 'Glob(outside)': 1, Glob: 1 });
+  assert.ok(!JSON.stringify(r.denied).includes('secret-dir'));
+  // no cwd known: the name alone, as before
+  assert.deepEqual(G.deniedTools([{ tool_name: 'Grep', tool_input: { path: '/opt/x' } }]), { Grep: 1 });
+});
+
+test('a relative path that leaves cwd, or a ~ path, is (outside) too (#620 review rev-2)', () => {
+  const d = (tool, input) => ({ tool_name: tool, tool_input: input });
+  assert.deepEqual(G.deniedTools([d('Grep', { pattern: 'x', path: '../base/engine' })], '/w/proj'), { 'Grep(outside)': 1 });
+  assert.deepEqual(G.deniedTools([d('Read', { file_path: '~/notes.md' })], '/w/proj'), { 'Read(outside)': 1 });
+  assert.deepEqual(G.deniedTools([d('Glob', { pattern: '../**/*.js' })], '/w/proj'), { 'Glob(outside)': 1 });
+  // a relative path that stays inside, even through .., is not
+  assert.deepEqual(G.deniedTools([d('Grep', { pattern: 'x', path: 'engine/../src' })], '/w/proj'), { Grep: 1 });
+  // a sibling whose name starts with cwd's is outside
+  assert.deepEqual(G.deniedTools([d('Grep', { pattern: 'x', path: '../proj2' })], '/w/proj/'), { 'Grep(outside)': 1 });
+});
+
 test('REQ-COORD-5: a later answer or a newer ask cancels a spec-approval default (AI review on blackjack#150)', () => {
   const spec = { id: 1, login: 'clawworks-spec-writer[bot]', body: '## Spec\nTIER: 2' };
   const ask = { id: 2, login: 'clawworks-orchestrator[bot]', body: 'NEXT: @delmar, approve the spec? (A, recommended) yes\nDEFAULT-CHOICE: approve-spec' };

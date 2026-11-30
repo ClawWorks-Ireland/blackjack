@@ -669,7 +669,7 @@ function metricsRecord(text, ctx = {}) {
     cost: Math.round(n(r && r.total_cost_usd) * 1e4) / 1e4,
     ms: n(r && r.duration_ms),
     denials: r ? (Array.isArray(r.permission_denials) ? r.permission_denials.length : n(r.permission_denials_count)) : 0,
-    denied: deniedTools(r && r.permission_denials),
+    denied: deniedTools(r && r.permission_denials, init && init.cwd),
     tokens: { in: n(u.input_tokens), out: n(u.output_tokens), cacheRead: n(u.cache_read_input_tokens), cacheWrite: n(u.cache_creation_input_tokens) },
   };
 }
@@ -678,8 +678,20 @@ function metricsRecord(text, ctx = {}) {
  * Which tools a run was refused, counted by name (team v2.18.1): a tool name, and for Bash its first two words
  * (`Bash(gh pr)`), so the waste check can say what to allow or stop asking for. No other argument is kept: a
  * command line can hold anything. At most 20 names.
+ * A refused Read, Grep or Glob of a path outside the run's cwd is `<tool>(outside)` (`Read(outside)`,
+ * `Grep(outside)`, `Glob(outside)`; #511): a search the allowlist permits by name can still be refused for its
+ * path, and the name alone didn't say which. A relative path is resolved against cwd, so `../base` is outside
+ * too, and a `~` path always is (#620's review, rev-2). No path is kept.
  */
-function deniedTools(denials) {
+function deniedTools(denials, cwd) {
+  const P = require('path').posix;
+  const root = typeof cwd === 'string' && cwd.startsWith('/') ? P.resolve(cwd) : '';
+  const outside = (p) => {
+    if (typeof p !== 'string' || p === '' || root === '') return false;
+    if (p.startsWith('~')) return true;
+    const abs = P.resolve(root, p);
+    return abs !== root && !abs.startsWith(root === '/' ? '/' : `${root}/`);
+  };
   if (!Array.isArray(denials)) return {};
   const out = {};
   for (const d of denials) {
@@ -688,7 +700,9 @@ function deniedTools(denials) {
     if (tool === 'Bash' && d.tool_input && typeof d.tool_input.command === 'string') {
       const words = d.tool_input.command.trim().split(/\s+/).slice(0, 2).map((w) => w.replace(/[^\w./-]/g, '').slice(0, 30)).filter(Boolean);
       key = `Bash(${words.join(' ')})`;
-    } else if (tool === 'mcp' || /^mcp__/.test(tool)) key = tool.slice(0, 60);
+    } else if (['Read', 'Grep', 'Glob'].includes(tool) && d.tool_input
+      && [d.tool_input.file_path, d.tool_input.path, tool === 'Glob' && d.tool_input.pattern].some(outside)) key = `${tool}(outside)`;
+    else if (tool === 'mcp' || /^mcp__/.test(tool)) key = tool.slice(0, 60);
     if (key in out || Object.keys(out).length < 20) out[key] = (out[key] || 0) + 1;
   }
   return out;

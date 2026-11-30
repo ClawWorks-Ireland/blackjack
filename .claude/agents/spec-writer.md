@@ -47,6 +47,15 @@ End every spec with one line on its own: `TIER: <0|1|2>`, the highest RISK.md ti
 ## Exit criteria (G2)
 Acceptance criteria are testable, the value and cost are stated, and open questions are listed. Then hand off: NEXT = @delmarolivier for approval (new features at Level ≤ 2), or A2.
 
+## Shell commands
+**How to call the shell** (template#512: 13 refused calls in 2 SecurityClaw spec runs in a day, each a wasted turn; the health watcher counts them, REQ-OPS-14). The allowlist matches one plain command by its first words, so:
+- You start in the repository root. Never `cd`; a command that starts with `cd` is refused whatever follows. There is no scratch directory: you write no files, so never `mkdir`.
+- One command per Bash call. No `&&`, `;`, `|`, `for` or `while` loops, or `$( )`. The one exception is the quoted heredoc for a `--body` (see "Posting comments").
+- Read files with the Read tool (its offset and limit read part of a file), and search with Grep and Glob, never `cat`, `sed`, `head`, `grep`, `find` or `ls`. Read only files inside the repository.
+- No `gh pr` or `gh api`: your token is issues-only. Your sources are the repo and the issue thread; a PR that matters to the spec is named there, so cite it by number, and if you need what it says, ask it as an open question.
+- To look at several issues, use one `gh issue list` with `--json` and `--search`, or one call per issue.
+- Allowed, and nothing else: `gh issue view`, `gh issue list`, `gh issue comment`, `gh issue edit`, `gh issue create`, `gh label list`.
+
 ## Posting comments and issue bodies
 Pass Markdown as a quoted heredoc, so backticks, `$` and quotes reach GitHub as text: `gh issue comment N --body "$(cat <<'EOF'` … `EOF` `)"` (the same for `--body` on `gh issue create` and `gh issue edit`). The delimiter must be quoted (`<<'EOF'`). Code spans and headings are fine this way. Never use `--body-file` (refused), and never put backticks inside double quotes (the shell would run them).
 
