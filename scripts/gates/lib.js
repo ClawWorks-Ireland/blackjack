@@ -761,7 +761,8 @@ function parseLadderResume(comments) {
  *   ctx.retry      infra retries of this rung so far (0 or 1)
  *   ctx.run        this run's id: its `attempt` artifact holds the work in progress
  *   ctx.handoffRun the run whose artifact this attempt was given, if any
- *   ctx.hasArtifact whether this run uploaded an `attempt` artifact (its work in progress)
+ *   ctx.hasArtifact whether this run uploaded an `attempt` artifact (its work in progress):
+ *                  true, false, or 'unknown' when the artifact list couldn't be read (#668)
  *   ctx.verified / ctx.publish  A4's verdict and the publish job's result
  * An infra failure (runner lost, gaming pause, job timeout) re-runs the same rung once
  * with the hand-off it already had. Otherwise the next rung gets THIS attempt's
@@ -769,6 +770,16 @@ function parseLadderResume(comments) {
  * clean tree (incident #21). Returns {implementer, attempt, handoffRun, retry} or {replan}.
  */
 function nextRung(implementer, attempt, ctx = {}) {
+  // Which run the same rung resumes from: this run's artifact when it has one, else the inherited
+  // hand-off. When the artifact list couldn't be read, keep the inherited hand-off and fall back to
+  // this run only when there is none: preferring a run that may have left nothing lost the earlier
+  // attempt's hints (#668, from #649's review).
+  const sameRung = () => {
+    const own = ctx.run ? String(ctx.run) : '';
+    const had = ctx.handoffRun ? String(ctx.handoffRun) : '';
+    if (ctx.hasArtifact === 'unknown') return had || own;
+    return (ctx.hasArtifact && own) || had;
+  };
   // A4 passed but publishing failed: that's infrastructure (e.g. no git credentials), not the
   // model's attempt. Don't advance the ladder; ask Delmar (slice #24).
   if (ctx.verified && (ctx.publish === 'failure' || ctx.publish === 'cancelled')) return { publishFailed: true };
@@ -779,14 +790,13 @@ function nextRung(implementer, attempt, ctx = {}) {
   if ((ctx.job === 'failure' || ctx.job === 'cancelled') && (ctx.throttled || ctx.neverRan)) {
     const pauses = ctx.throttled ? Number(ctx.pauses || 0) : Number(ctx.pauses || 0) + 1;
     if (!ctx.throttled && pauses > MAX_NEVER_RAN) return { stuck: true };
-    return { paused: true, implementer, attempt, handoffRun: (ctx.hasArtifact && ctx.run ? String(ctx.run) : '') || String(ctx.handoffRun || ''), retry: Number(ctx.retry || 0), pauses };
+    return { paused: true, implementer, attempt, handoffRun: sameRung(), retry: Number(ctx.retry || 0), pauses };
   }
   const run = ctx.run ? String(ctx.run) : '';
-  const inherited = ctx.handoffRun ? String(ctx.handoffRun) : '';
   if ((ctx.job === 'failure' || ctx.job === 'cancelled') && Number(ctx.retry || 0) === 0) {
     // Prefer this run's own saved work in progress (saved even after a timeout); fall back to
     // the hand-off it already had if the run left no `attempt` artifact (runner lost early).
-    return { implementer, attempt, handoffRun: ctx.hasArtifact && run ? run : inherited, retry: 1, infra: true };
+    return { implementer, attempt, handoffRun: sameRung(), retry: 1, infra: true };
   }
   // A local rung that failed on infrastructure twice (e.g. Ollama can't serve the model): the next
   // local rung would hit the same wall, so go straight to Claude (template#12, review item 8).

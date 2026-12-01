@@ -73,6 +73,8 @@ Delmar's sessions can message each other (`/list-agents` shows them). Use that i
 
 **On the PC.** If this folder is open in the Claude desktop app on Windows (a `\\wsl.localhost\...` path), run git, node, npm, gh and every script inside WSL: `wsl.exe -e bash -lc "cd ~/console/<repo> && <command>"`. Windows git can't see Linux file modes, so a commit from it strips scripts' executable bit. Read and edit files with the file tools through the `\\wsl.localhost` path. Before any commit, run `git diff --summary` in WSL, and `chmod +x` anything showing `mode change 100755 => 100644`.
 
+**Work that must outlive a reboot isn't yours to watch in the desktop app** (Delmar, 2026-11-28). The desktop app doesn't start when the PC reboots, and he doesn't use it day to day, so a desktop session stops until someone opens it, and its background watchers die with it. Leave each follow-up to whatever already does it (the team's own gates and the watcher), or open an issue in ClawWorks-Ireland/agent-team-template with the `console-work` label, and message the console the link. Never rely on your own watcher.
+
 The checkout in `~/console/<repo>` is shared with the console. Do branch work in your own worktree (`git worktree add .claude/worktrees/<name> -b <branch> origin/main`; `CLAUDE.local.md` setup keeps that folder out of git), and leave the main checkout on `main`. Never run `git add -A` in the main checkout.
 
 **On the Air.** Run commands in the shell as usual; nothing goes through WSL. Do branch work in a worktree there too. The `manual_checks` steps that run on the Air are Delmar's to run, not yours, unless he asks you to run one with him watching.

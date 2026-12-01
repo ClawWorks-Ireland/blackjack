@@ -323,6 +323,14 @@ test('T11 ladder: infra failure re-runs the same rung once with the hand-off it 
     { implementer: 'local', attempt: 1, handoffRun: 'R1', retry: 1, infra: true });
   assert.deepEqual(G.nextRung('claude', 1, { job: 'failure', retry: 0, run: '300', handoffRun: '200', hasArtifact: false }),
     { implementer: 'claude', attempt: 1, handoffRun: '200', retry: 1, infra: true });
+  // #668: an unreadable artifact list keeps the inherited hand-off; this run only when there is none
+  assert.deepEqual(G.nextRung('claude', 1, { job: 'failure', retry: 0, run: '300', handoffRun: '200', hasArtifact: 'unknown' }),
+    { implementer: 'claude', attempt: 1, handoffRun: '200', retry: 1, infra: true });
+  assert.deepEqual(G.nextRung('local', 1, { job: 'cancelled', retry: 0, run: '300', handoffRun: '', hasArtifact: 'unknown' }),
+    { implementer: 'local', attempt: 1, handoffRun: '300', retry: 1, infra: true });
+  // The same rule when the attempt pauses (throttled) instead of retrying
+  assert.equal(G.nextRung('claude', 1, { job: 'failure', retry: 0, run: '300', handoffRun: '200', hasArtifact: 'unknown', throttled: true }).handoffRun, '200');
+  assert.equal(G.nextRung('claude', 1, { job: 'failure', retry: 0, run: '300', handoffRun: '200', hasArtifact: true, throttled: true }).handoffRun, '300');
   // Second infra failure advances, handing over that run's saved work in progress
   assert.deepEqual(G.nextRung('claude', 1, { job: 'failure', retry: 1, run: '301', handoffRun: '200' }),
     { implementer: 'claude', attempt: 2, handoffRun: '301', retry: 0 });
