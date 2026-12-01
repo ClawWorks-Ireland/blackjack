@@ -482,9 +482,10 @@ jobs:
           # (runner lost, gaming pause, job timeout) re-runs the same rung once; otherwise the next
           # rung gets this run's `attempt` artifact (incident #21).
           export JOB="${{ inputs.implementer == 'local' && needs.local.result || needs.claude.result }}" RETRY="$RETRY" HANDOFF="$HANDOFF_RUN"
-          # A read that fails after its retries is never an answer (REQ-OPS-21): unknown means "it may be there", since the
-          # next rung's download already tolerates a missing artifact, rather than dropping the hand-off.
-          HAS_ART=$(retry gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" -q '[.artifacts[]|select(.name=="attempt")]|length') || { echo "::warning::couldn't read this run's artifacts: passing the hand-off on, in case it's there"; HAS_ART=1; }
+          # A read that fails after its retries is never an answer (REQ-OPS-21): unknown keeps the hand-off this rung
+          # inherited, and passes this run only when there is none (nextRung; #668). Treating unknown as "it's there"
+          # dropped the inherited hints whenever this run had in fact left nothing (runner lost early).
+          HAS_ART=$(retry gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" -q '[.artifacts[]|select(.name=="attempt")]|length') || { echo "::warning::couldn't read this run's artifacts: keeping the inherited hand-off, or passing this run's if there is none"; HAS_ART=unknown; }
           export HAS_ART
           export VERIFIED="${{ needs.verify.outputs.pass }}" PUBLISH="${{ needs.publish.result }}"
           # A usage limit or a model that never ran pauses the attempt instead of using it up (team v2.10.2).
@@ -492,7 +493,7 @@ jobs:
           THROTTLED=$(retry gh issue list -R "$GITHUB_REPOSITORY" --label throttled --state open --json number -q length) || { echo "::warning::couldn't read the throttle state: pausing this attempt rather than using it up"; THROTTLED=1; }
           NEVER_RAN=$( [ -f exec/claude-exec.json ] && node -e 'console.log(require("./scripts/gates/lib.js").modelNeverRan(require("fs").readFileSync("exec/claude-exec.json","utf8")))' || echo false)
           export THROTTLED NEVER_RAN
-          NEXT=$(node -e 'const e=process.env; console.log(JSON.stringify(require("./scripts/gates/lib.js").nextRung(e.IMPL, Number(e.ATTEMPT), { job: e.JOB, retry: Number(e.RETRY || 0), run: e.GITHUB_RUN_ID, handoffRun: e.HANDOFF, hasArtifact: Number(e.HAS_ART) > 0, verified: e.VERIFIED === "true", publish: e.PUBLISH, throttled: Number(e.THROTTLED) > 0, neverRan: e.NEVER_RAN === "true", pauses: Number(e.PAUSES || 0) })))')
+          NEXT=$(node -e 'const e=process.env; console.log(JSON.stringify(require("./scripts/gates/lib.js").nextRung(e.IMPL, Number(e.ATTEMPT), { job: e.JOB, retry: Number(e.RETRY || 0), run: e.GITHUB_RUN_ID, handoffRun: e.HANDOFF, hasArtifact: e.HAS_ART === "unknown" ? "unknown" : Number(e.HAS_ART) > 0, verified: e.VERIFIED === "true", publish: e.PUBLISH, throttled: Number(e.THROTTLED) > 0, neverRan: e.NEVER_RAN === "true", pauses: Number(e.PAUSES || 0) })))')
           field() { node -p "String(JSON.parse(process.argv[1]).$1 ?? '')" "$NEXT"; }
           if [ "$(field publishFailed)" = true ]; then
             retry gh issue edit "$ISSUE" -R "$GITHUB_REPOSITORY" --add-label needs-human --add-label status:blocked
