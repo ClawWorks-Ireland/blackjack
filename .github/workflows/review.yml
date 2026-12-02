@@ -19,7 +19,9 @@ env:
   SHA: ${{ github.event.pull_request.head.sha }}
 jobs:
   prep:
-    if: ${{ !github.event.pull_request.draft && github.event.pull_request.base.ref == 'main' }}   # PRs to main only (A7 sec-1 on blackjack#194)
+    # PRs to main only (A7 sec-1 on blackjack#194). Not the watcher's re-render PRs (#681): template-render.yml gives
+    # their verdict with no model, from the template's own review (lib.js RENDER_BRANCH_PREFIX).
+    if: ${{ !github.event.pull_request.draft && github.event.pull_request.base.ref == 'main' && !(startsWith(github.event.pull_request.head.ref, 'chore/team-render-') && github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: [self-hosted, vm-keyed]
     timeout-minutes: 5
     outputs:

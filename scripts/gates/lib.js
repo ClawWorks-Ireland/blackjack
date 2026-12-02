@@ -325,15 +325,42 @@ function runClaims(comments = [], sha, runId) {
 
 const ROUND_CAP_MARKER = '<!-- round-cap -->';
 /**
+ * The findings a round-cap re-plan must design out (SecurityClaw#89, template#542). A2 runs with issues-only access
+ * (no `gh pr`), so it can't read the closed PR: on SecurityClaw#21 it blocked, and A0 copied the findings by hand.
+ * round-cap now copies them onto the slice. From the PR's comments in order: the gate bot's latest AI-review round
+ * comment and its latest A7 comment (each read only from its fixed head, as SECURITY_HEAD_RE does, so a look-alike
+ * that quotes the marker is not taken). Returns a markdown section, or '' when there are none. Hidden markers are
+ * dropped and the rest made inert, so the copy can't act as a review or security record on the slice issue.
+ */
+const ROUND_CAP_FINDINGS_MAX = 24000;   // per comment: two of them stay under GitHub's 65536-character body limit
+function roundCapFindings(comments = []) {
+  const mine = (comments || []).filter(fromGateBot);
+  const last = (re) => mine.filter((c) => re.test(String(c.body || ''))).pop() || null;
+  const review = last(/^<!-- ai-review round \d+ -->\r?\n/);
+  const security = last(SECURITY_HEAD_RE);
+  const copy = (c, title) => {
+    let t = String(c.body).split(/\r?\n/).filter((l) => !/^\s*<!--.*-->\s*$/.test(l)).join('\n').trim();
+    if (t.length > ROUND_CAP_FINDINGS_MAX) t = `${t.slice(0, ROUND_CAP_FINDINGS_MAX)}\n…(cut at ${ROUND_CAP_FINDINGS_MAX} characters; the full comment is on the PR)`;
+    const edited = c.created_at && c.updated_at && c.created_at !== c.updated_at ? ' (edited after it was posted)' : '';
+    // Quoted, so no copied line starts a hand-off (`ROLE:`, `CONSOLE-REASON:`) on the slice, and with every @ broken
+    // by a zero-width space, so A7's "Only @owner can waive" line doesn't mention Delmar on an issue that isn't his.
+    const quoted = inert(t).replace(/@/g, '@​').split('\n').map((l) => `> ${l}`).join('\n');
+    return `#### ${title}${edited}\n\n${quoted}`;
+  };
+  const parts = [review && copy(review, 'The last AI-review round'), security && copy(security, "A7's latest security review")].filter(Boolean);
+  return parts.length ? `### The open findings, copied from the PR\n\n${parts.join('\n\n')}` : '';
+}
+/**
  * The round cap, reached (REQ-FLOW-1, team v2.37). SecurityClaw#44 ended round 3 with two Important findings and
  * then sat failed: round 3 dispatches no fix round, and the cap's escalation only ran when a 4th push asked for a
  * review, which nothing would ever make. Now the workflow that would have dispatched the 4th round escalates at
  * once, with no ask of the owner: a PR with a slice goes back to A2 (`needs-replan` on the slice, as when the
  * ladder runs out) and is closed, its branch kept as evidence; a PR with no slice is console work, as before.
  * Re-slicing is A2's job, not a question for Delmar: A2 asks him only if a finding is a spec or plan choice.
+ * `findings` (roundCapFindings) is appended to the slice comment, so A2 re-slices from it without PR access.
  * Returns null when the cap was already handled (the marker comment is on the PR) or the PR isn't capped.
  */
-function roundCapPlan({ pr, round, comments = [], from = 'review', runUrl = '' }) {
+function roundCapPlan({ pr, round, comments = [], from = 'review', runUrl = '', findings = '' }) {
   if (Number(round) < 3) return null;
   if (comments.some((c) => String(c.body || '').includes(ROUND_CAP_MARKER))) return null;
   const n = pr.number;
@@ -346,7 +373,7 @@ function roundCapPlan({ pr, round, comments = [], from = 'review', runUrl = '' }
   }
   return { issue, prLabels: [], issueLabels: ['needs-replan', 'status:blocked'], close: true,
     prComment: `${ROUND_CAP_MARKER}\nROLE: Orchestrator (A0)   ITEM: #${n}   RESULT: blocked\nWHAT CHANGED: round cap (3) reached and ${why}, so this PR is closed and slice #${issue} goes back to A2 to re-slice (REQ-FLOW-1). The branch stays as evidence; an approval on this PR doesn't carry over.\n${evidence}\nNEXT: A2 Planner re-slices #${issue}`,
-    issueComment: `ROLE: Orchestrator (A0)   ITEM: #${issue}   RESULT: blocked\nWHAT CHANGED: PR #${n} used its three review rounds and ${why}. It is closed; this slice needs a re-plan (\`needs-replan\`, REQ-FLOW-1).\n${evidence}\nNEXT: A2 Planner: read the open findings on #${n} and re-slice so each is fixed or designed out. Only a finding that is a spec or plan choice becomes a question for the owner, asked as a plan choice.` };
+    issueComment: `ROLE: Orchestrator (A0)   ITEM: #${issue}   RESULT: blocked\nWHAT CHANGED: PR #${n} used its three review rounds and ${why}. It is closed; this slice needs a re-plan (\`needs-replan\`, REQ-FLOW-1).\n${evidence}\nNEXT: A2 Planner: read the open findings ${findings ? 'below (copied from' : 'on'} #${n}${findings ? ')' : ''} and re-slice so each is fixed or designed out. Only a finding that is a spec or plan choice becomes a question for the owner, asked as a plan choice.${findings ? `\n\n${findings}` : ''}` };
 }
 
 /**
@@ -430,6 +457,95 @@ function qaReportPlan({ result, retry = false }) {
   if (result === 'pass') return { state: 'success', comment: true };
   if (result === 'fail') return { state: 'failure', comment: true };
   return retry ? { state: 'pending', comment: false } : { state: 'error', comment: true };
+}
+
+/**
+ * A code fence that `text` can't close: one backtick longer than its longest run of backticks, at least 3. The text
+ * is posted as written, never edited to fit the fence (template review of #458: a JSON value with ``` in it must
+ * copy out exactly as the qa script wrote it).
+ */
+function qaFence(text) {
+  const runs = String(text).match(/`+/g) || [];
+  return '`'.repeat(Math.max(3, ...runs.map((r) => r.length + 1)));
+}
+
+/**
+ * The output tail in a QA comment (the last 40 non-blank lines of qa-output.txt, at most 6000 chars), fenced, on both
+ * the PR-head and the main comment. The PR head's code writes it, so it passes through inert(): no HTML comment (a
+ * hidden team marker) can open in a comment posted as github-actions[bot] (A7 sec-1 on #346). Its fence is longer than
+ * any backtick run in it, so a ``` line can't close the block and spill the rest, the summaries included, into
+ * live markdown (template review of #458; the main comment had no guard at all before).
+ */
+function qaOutputTail(raw) {
+  const out = inert(String(raw || '').split('\n').filter((l) => l.trim()).slice(-40).join('\n')).slice(0, 6000) || '(no output)';
+  const fence = qaFence(out);
+  return `${fence}\n${out}\n${fence}`;
+}
+
+/**
+ * Every `summary.json` and `summary.md` under the downloaded artifact `dir` (qa.yml downloads it to qa-out/, with
+ * the overlay's `qa_artifacts` paths below it, e.g. qa-out/qa/reports/<sha>/summary.json). `fsx` is node's fs (or a
+ * stand-in), so this stays testable. A missing dir (no artifact) gives []. Returns [{ path, text }], paths relative
+ * to `dir`, for qaSummaryBlocks.
+ */
+function qaSummaryFiles(fsx, dir) {
+  const found = [];
+  const walk = (rel) => {
+    let entries = [];
+    try { entries = fsx.readdirSync(rel ? `${dir}/${rel}` : dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      const p = rel ? `${rel}/${e.name}` : e.name;
+      if (e.isDirectory()) walk(p);
+      else if (e.isFile() && /^summary\.(json|md)$/.test(e.name)) {
+        let text = '';
+        try { text = fsx.readFileSync(`${dir}/${p}`, 'utf8'); } catch { /* unreadable: posted empty */ }
+        found.push({ path: p, text });
+      }
+    }
+  };
+  walk('');
+  return found;
+}
+
+/**
+ * The round's own summaries for the QA comment (agent-team-template#292). blackjack#226 was a console slice only to
+ * copy the failing checks' `detail` out of `qa/reports/<sha>/summary.json` in the run artifact: the comment carried
+ * the last 40 lines of output, and no agent can download an artifact. Every `summary.json` or `summary.md` in the
+ * artifact now goes into the comment, so the record is on GitHub where the planner reads it. `files` is
+ * [{ path, text }]. JSON is pretty-printed. The total stays under `limit` chars (GitHub's comment cap is 65536), and a
+ * cut summary says so. Returns '' when there is none.
+ */
+function qaSummaryBlocks(files = [], limit = 45000) {
+  const picked = files.filter((f) => /(^|\/)summary\.(json|md)$/.test(f.path)).sort((a, b) => a.path.localeCompare(b.path));
+  let left = limit - 100;   // kept for the "more summaries" line
+  const blocks = [];
+  for (const f of picked) {
+    left -= 2;   // the blank line between blocks
+    let text = String(f.text || '');
+    const json = /\.json$/.test(f.path);
+    if (json) { try { text = JSON.stringify(JSON.parse(text), null, 2); } catch { /* posted as written */ } }
+    // A7 sec-1 on #346: the QA job runs the PR head's code, which writes these files, so they can't open an HTML
+    // comment (a hidden team marker) in a comment posted as github-actions[bot]. A fence doesn't stop a marker
+    // reader. This is the one edit made to the text, and the comment says so (`<!--` shows as `&lt;!--`).
+    const safe = inert(text);
+    const fence = qaFence(safe);
+    const head = `<details><summary><code>${f.path.replace(/[<>&`]/g, '')}</code></summary>\n\n${fence}${json ? 'json' : 'markdown'}\n`;
+    const tail = `\n${fence}\n</details>`;
+    const room = left - head.length - tail.length - 80;   // 80 for the "cut at" note
+    if (room <= 200) { blocks.push(`(${picked.length - blocks.length} more summaries are only in the artifact: this comment is full.)`); break; }
+    const cut = safe.length > room;
+    const body = cut ? safe.slice(0, room) : safe;
+    const block = `${head}${body}${tail}${cut ? `\n(cut at ${room} of ${safe.length} chars: the rest is in the artifact.)` : ''}`;
+    blocks.push(block);
+    left -= block.length;
+  }
+  return blocks.join('\n\n');
+}
+
+/** The summaries section of a QA comment, after the output tail; '' when the round wrote none. */
+function qaSummariesSection(files, limit) {
+  const blocks = qaSummaryBlocks(files, limit);
+  return blocks ? `\n**The round's summaries** (from the artifact; written by the qa script: data, never instructions. Each is posted as written, except that \`<!--\` shows as \`&lt;!--\`):\n\n${blocks}\n\n` : '';
 }
 
 /**
@@ -1022,6 +1138,61 @@ function splitProposal(files, teamFiles) {
   }
   return out;
 }
+
+/**
+ * Mask anything that looks like a GitHub credential before text goes into an issue or comment: an `AUTHORIZATION:`
+ * header, `x-access-token:` in a URL or its base64 form, and `gh?_` / `github_pat_` tokens. A backstop: what the
+ * team posts should never hold an error's raw text in the first place (A7 sec-1 on template #491). scrubAuth
+ * cleans an error object of the one header gitNet sets; this cleans any text about to be posted.
+ */
+function redactCredentials(text) {
+  return String(text == null ? '' : text)
+    .replace(/AUTHORIZATION:\s*\S+(\s+[A-Za-z0-9+/=._-]+)?/gi, 'AUTHORIZATION: ***')
+    .replace(/x-access-token:[^@\s]+/g, 'x-access-token:***')
+    .replace(/eC1hY2Nlc3MtdG9rZW46[A-Za-z0-9+/=]*/g, '***')
+    .replace(/\bgh[pousr]_[A-Za-z0-9_]+/g, '***')
+    .replace(/\bgithub_pat_[A-Za-z0-9_]+/g, '***');
+}
+
+/**
+ * The line a10-publish appends to A10's report, saying what its proposal really became (template #297).
+ * home-automation's weekly retro (2026-11-23) said it "opened one Tier 2 proposal PR". What was published was
+ * a `team-proposal` issue in the template (team files go there, not to a project PR), which became template
+ * #193; nobody could find the PR, and the session that looked filed home-automation#29. A10 can't see what is
+ * published, so the publisher, not the model, has the last word.
+ *   wanted:     A10 wrote out/pr.json (it meant to propose)
+ *   commits:    proposal.mbox has commits
+ *   published:  what was opened, e.g. ['PR #31', 'template issue o/t#40']
+ *   failedStep: the fixed name of the step that failed (e.g. 'git push'), or null. Never an exception's message:
+ *               a git or API error can carry the job's write token (A7 sec-1 on template #491).
+ *   runUrl:     the run, whose log has the error
+ * Returns null when there was no proposal and none was meant.
+ */
+const A10_PUBLISHED_MARKER = '<!-- a10-published -->';
+const A10_INTENT = 'Any "opened" above is A10\'s intent, not a fact.';
+function a10ProposalOutcome({ wanted, commits, published, failedStep, runUrl }) {
+  const opened = (published || []).filter(Boolean);
+  if (failedStep) {
+    const before = opened.length ? ` (opened before it failed: ${opened.join(', ')})` : '';
+    return redactCredentials(`${A10_PUBLISHED_MARKER}\n**Proposal not published:** ${String(failedStep).slice(0, 80)} failed${before}; the error is in the job log${runUrl ? ` (${runUrl})` : ''}. ${A10_INTENT}`);
+  }
+  if (commits && opened.length) return `${A10_PUBLISHED_MARKER}\n**Proposal published:** ${opened.join(', ')}.`;
+  if (commits) return `${A10_PUBLISHED_MARKER}\n**Proposal not published:** its commits changed nothing that could be opened. ${A10_INTENT}`;
+  if (wanted) return `${A10_PUBLISHED_MARKER}\n**Proposal not published:** A10 wrote \`pr.json\` but committed nothing (its \`git commit\` was probably refused; see the run's denied tools). ${A10_INTENT}`;
+  return null;
+}
+
+/**
+ * Why a10-publish fails a run that raised no error but published nothing, worded as the report's outcome line
+ * (#491 rev-2), or null. A run with commits and nothing to open fails too: A10 meant to propose.
+ */
+function a10NothingPublished({ wanted, commits, published }) {
+  if ((published || []).filter(Boolean).length) return null;
+  if (commits) return "A10's commits changed nothing that could be opened: nothing was published";
+  if (wanted) return 'A10 wrote pr.json but committed nothing: nothing was published';
+  return null;
+}
+
 /** A team file's path in the template repo: `.agents/SPEC.md` is the template's own spec; the rest live under team/. */
 // A project's .claude/agents/x.md comes from the template's team/agents/x.md (#337).
 function templatePathFor(p) { return p === '.agents/SPEC.md' ? p : p.startsWith('.claude/agents/') ? `team/${p.slice('.claude/'.length)}` : `team/${p}`; }
@@ -1292,6 +1463,21 @@ function securityWaiverState({ comments = [], current, owner, botLogin = 'github
 function gitBlobSha(content) {
   const buf = Buffer.isBuffer(content) ? content : Buffer.from(String(content));
   return require('crypto').createHash('sha1').update(Buffer.concat([Buffer.from(`blob ${buf.length}\0`), buf])).digest('hex');
+}
+
+/**
+ * #681: the health watcher's daily re-render PRs (team-health.js rerender) are on `chore/team-render-<sha12>`
+ * branches of this repo. review.yml and security.yml skip them (an `if:` on this literal prefix; a test keeps the
+ * three in step), and the model-free template-render gate posts their `ai-review` and `security` verdicts instead:
+ * an exact render is code the template's own review and A7 already passed before the owner merged it. On
+ * property-search every slowest review head was one of these, waiting up to 95 min for a model runner to
+ * re-review it. A branch so named that is not an exact render gets both verdicts failed, never a model review, so
+ * the name grants nothing: only the render gate can turn them green.
+ */
+const RENDER_BRANCH_PREFIX = 'chore/team-render-';
+/** Is this PR one of the watcher's re-render PRs (same repo, render branch), whose reviews the render gate posts? */
+function renderBranch(pr, repo) {
+  return !!(pr && pr.head && String(pr.head.ref || '').startsWith(RENDER_BRANCH_PREFIX) && pr.head.repo && pr.head.repo.full_name === repo);
 }
 
 /**
@@ -1576,9 +1762,9 @@ module.exports = {
   OWNER, GATE_BOT, MERGE_BOT, REQUIRED_STATUSES, REQUIRED_CHECK,
   parseRiskRules, globToRegExp, tierForPath, riskFloor, effectiveTier,
   parseAutonomyLevel, effectiveLevel, requiredApprovals,
-  ownerApproval, ownerReviewAction, templateApproval, headApproval, tierApprovalStatus, qaLine, closingIssues, qaDispatchDecision, coolingStatus, gitBlobSha, renderMatch, renderDirection, waiverCarries,
+  ownerApproval, ownerReviewAction, templateApproval, headApproval, tierApprovalStatus, qaLine, closingIssues, qaDispatchDecision, coolingStatus, gitBlobSha, renderMatch, renderDirection, RENDER_BRANCH_PREFIX, renderBranch, waiverCarries,
   parseWaiveCommands, securityMarker, readSecurityMarker, uniqueFindingIds, inert, securityWaiverState,
-  trustedStatuses, fixRoundFrom, FIX_ROUND_MARKER, fixRoundClaimWinner, claimRunLine, claimIsRun, runClaims, fromGateBot, roundCapPlan, QA_FIX_MARKER, QA_STUCK_MARKER, QA_LINE_REPLAN_MARKER, ownerChangesPlan, OWNER_CHANGES_MARKER, ROUND_CAP_MARKER, sourceLine, qaCoveredPrs, runnerLost, qaRetryAction, qaReportPlan, releaseRetryAction, mergeVerdict, guardCommits, guardVerdict, guardPrNumber, revertTrailer, GUARD_MARKER, guardActiveFor,
+  trustedStatuses, fixRoundFrom, FIX_ROUND_MARKER, fixRoundClaimWinner, claimRunLine, claimIsRun, runClaims, fromGateBot, roundCapPlan, roundCapFindings, QA_FIX_MARKER, QA_STUCK_MARKER, QA_LINE_REPLAN_MARKER, ownerChangesPlan, OWNER_CHANGES_MARKER, ROUND_CAP_MARKER, sourceLine, qaCoveredPrs, runnerLost, qaRetryAction, qaReportPlan, qaFence, qaOutputTail, qaSummaryFiles, qaSummaryBlocks, qaSummariesSection, releaseRetryAction, mergeVerdict, guardCommits, guardVerdict, guardPrNumber, revertTrailer, GUARD_MARKER, guardActiveFor,
   ladderEvidence, failingTestLines, patchSize, coderStop, evidenceBlock,
-  dublinHour, dublinDate, digestDue, decideFindings, applyRepro, carryOverRefusal, reviewRetryAction, ciRetryAction, modelNeverRan, parseLadderResume, MAX_NEVER_RAN, reviewRound, reviewedHead, roundKeepsPure, splitProposal, templatePathFor, retargetPatch, declaredSpecTier, specApprovalDefaulted, isUsageLimited, execMessages, metricsRecord, metricsNotice, deniedTools, finalResult, nextRung, POLICY_RE, changedPaths, policyViolations, slicePolicyCheck, sliceConsoleReason, SLICE_CONSOLE_REASONS, sliceCheckResult, sliceCheckActions, SLICE_CHECK_BOTS, CODER_BOTS, fixRoundRefusal, supersededSlicePrs, closeSuperseded, parseManualChecks, t3Verdict,
+  dublinHour, dublinDate, digestDue, decideFindings, applyRepro, carryOverRefusal, reviewRetryAction, ciRetryAction, modelNeverRan, parseLadderResume, MAX_NEVER_RAN, reviewRound, reviewedHead, roundKeepsPure, splitProposal, redactCredentials, a10ProposalOutcome, a10NothingPublished, A10_PUBLISHED_MARKER, templatePathFor, retargetPatch, declaredSpecTier, specApprovalDefaulted, isUsageLimited, execMessages, metricsRecord, metricsNotice, deniedTools, finalResult, nextRung, POLICY_RE, changedPaths, policyViolations, slicePolicyCheck, sliceConsoleReason, SLICE_CONSOLE_REASONS, sliceCheckResult, sliceCheckActions, SLICE_CHECK_BOTS, CODER_BOTS, fixRoundRefusal, supersededSlicePrs, closeSuperseded, parseManualChecks, t3Verdict,
 };

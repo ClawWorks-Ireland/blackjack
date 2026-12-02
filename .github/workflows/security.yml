@@ -14,7 +14,9 @@ permissions:
 # Concurrency is per job: a skipped run (any other comment) must never take a pending review's slot.
 jobs:
   review:
-    if: github.event_name == 'pull_request_target' && !github.event.pull_request.draft && github.event.pull_request.base.ref == 'main'
+    # Not the watcher's re-render PRs (#681): template-render.yml gives their verdict with no model, from A7's review
+    # in the template (lib.js RENDER_BRANCH_PREFIX).
+    if: github.event_name == 'pull_request_target' && !github.event.pull_request.draft && github.event.pull_request.base.ref == 'main' && !(startsWith(github.event.pull_request.head.ref, 'chore/team-render-') && github.event.pull_request.head.repo.full_name == github.repository)
     concurrency:
       group: security-${{ github.event.pull_request.number }}
       cancel-in-progress: true
