@@ -101,6 +101,11 @@ jobs:
       - name: Freeze the job guard before the model starts (a model edit cannot change it)
         run: |
           cat scripts/agents/policy-guard.js > "$RUNNER_TEMP/job-guard.js"
+          # The fact-check lens fetches only the URLs the diff adds (REQ-OPS-17), frozen here from pr.diff before the
+          # model starts: "cited URLs only" in code, not a prompt rule (A7 sec-2 on #1042, #1043). The other lenses
+          # are denied WebFetch outright.
+          cat scripts/agents/web-guard.js > "$RUNNER_TEMP/web-guard.js"
+          node "$RUNNER_TEMP/web-guard.js" --seed pr.diff > "$RUNNER_TEMP/web-guard.json"
           # One runner per Linux user (REQ-CFG-3): two runners under one user share ~/.local, and two
           # Claude jobs at once corrupt each other's Claude Code install (blackjack#53). Fail loudly.
           n=$(find "$HOME" -maxdepth 2 -path "$HOME/actions-runner*/.runner" | wc -l)
@@ -110,7 +115,8 @@ jobs:
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           path_to_claude_code_executable: /opt/agent-team/claude/current/bin/claude   # the pool's pinned install: no per-job installs (REQ-CFG-3)
-          settings: '{"hooks":{"PreToolUse":[{"matcher":"Bash|Read|Grep|Glob","hooks":[{"type":"command","command":"GUARD_MODE=job node \"$RUNNER_TEMP/job-guard.js\""}]}]}}'   # credential reads, gh file flags (REQ-CFG-3)
+          # credential reads, gh file flags (REQ-CFG-3); web-guard: WebFetch opens only the diff's added URLs (#1043)
+          settings: '{"hooks":{"PreToolUse":[{"matcher":"Bash|Read|Grep|Glob","hooks":[{"type":"command","command":"GUARD_MODE=job node \"$RUNNER_TEMP/job-guard.js\""}]},{"matcher":"WebFetch","hooks":[{"type":"command","command":"WEB_GUARD_FILE=\"$RUNNER_TEMP/web-guard.json\" node \"$RUNNER_TEMP/web-guard.js\""}]}]}}'
           github_token: ${{ steps.app.outputs.token }}
           allowed_bots: "github-actions,clawworks-orchestrator,clawworks-spec-writer,clawworks-planner,clawworks-local-coder,clawworks-claude-coder,clawworks-self-checker,clawworks-bug-hunter,clawworks-finding-checker,clawworks-security-reviewer,clawworks-risk-classifier,clawworks-release-manager,clawworks-incident-reviewer,clawworks-console"   # our own automation only (REQ-COMMS-3)
           prompt: |
@@ -119,7 +125,7 @@ jobs:
           claude_args: >-
             --append-system-prompt-file .claude/agents/bug-hunter-${{ matrix.lens }}.md --model sonnet --max-turns 40
             --allowedTools "Read,Grep,Glob${{ matrix.lens == 'fact-check' && ',WebFetch' || '' }}"
-            --disallowedTools "Read(~/actions-runner*/.credentials*),Read(~/actions-runner*/.runner),Read(~/actions-runner*/.env),Read(~/.claude/**),Read(//proc/**),Edit,Write,MultiEdit,NotebookEdit,Bash,${{ matrix.lens == 'fact-check' && '' || 'WebFetch,' }}WebSearch,Task,SendMessage,ListAgents"
+            --disallowedTools "Read(~/actions-runner*/.credentials*),Read(~/actions-runner*/.runner),Read(~/actions-runner*/.env),Read(~/.claude/**),Read(//proc/**),Edit,Write,MultiEdit,NotebookEdit,Bash,${{ matrix.lens != 'fact-check' && 'WebFetch,' || '' }}WebSearch,Task,SendMessage,ListAgents"
             --json-schema '${{ steps.s.outputs.schema }}'
       - name: Team metrics (REQ-OPS-14; no model, read by the health watcher)
         continue-on-error: true   # a metric never fails the job

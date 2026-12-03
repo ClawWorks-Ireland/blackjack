@@ -52,6 +52,8 @@ scripts/agents/local-implement.test.js
 scripts/agents/package.json
 scripts/agents/policy-guard.js
 scripts/agents/policy-guard.test.js
+scripts/agents/web-guard.js
+scripts/agents/web-guard.test.js
 scripts/evals/package.json
 scripts/evals/replay.js
 scripts/gates/dispatch.test.js

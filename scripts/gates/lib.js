@@ -380,7 +380,8 @@ function roundCapPlan({ pr, round, comments = [], from = 'review', runUrl = '', 
  * A slice's `Source: <repo>@<sha>` line (blackjack#199 imported from botversusbot.com and sat as console work,
  * because a coder can only read its own repo): { repo, sha }, { error }, or null. The repo must be in this org and
  * named in the overlay's `source_repos` (H's Tier 2 choice per project); implement.yml then fetches that commit
- * read-only, in a key job, and hands it to the coder as `source/<repo>/`.
+ * with a contents-read token, in a key job, and hands it to the coder as `$RUNNER_TEMP/source/<repo>/`, outside the
+ * tested tree (blackjack#248).
  */
 function sourceLine(body, allowed = [], org = 'ClawWorks-Ireland') {
   const m = /^Source:[ \t]*(\S+)[ \t]*$/m.exec(String(body || ''));
@@ -561,15 +562,15 @@ function releaseRetryAction({ run, jobs = [], annotations = [] }) {
   return { action: 'rerun', reason: 'attempt 1: verify lost its runner' };
 }
 
+/** update-branch's error for a PR that conflicts with main (GitHub: 422 "merge conflict between base and head"). */
+const updateConflict = (e) => !!e && e.status === 422 && /conflict/i.test(String(e.message));
+
 /**
  * REQ-GATE-1: everything A9 verifies before a merge, on the PR's latest head.
  * Recomputes approvals and cooling itself rather than trusting their statuses
  * (those workflows run on review events, which use the PR's own workflow files).
  * Returns {ok, behind, reasons[]}.
  */
-/** update-branch's error for a PR that conflicts with main (GitHub: 422 "merge conflict between base and head"). */
-const updateConflict = (e) => !!e && e.status === 422 && /conflict/i.test(String(e.message));
-
 function mergeVerdict({ pr, statuses, checkRuns, reviews, tier, level, now = new Date(), coolingHours = 24, behindBy = 0, qa = null }) {
   const reasons = [];
   if (pr.state !== 'open') reasons.push(`PR is ${pr.state}`);
@@ -1514,10 +1515,6 @@ function renderMatch({ changed = [], rendered = {}, head = {}, baseManifest = []
 /** The coder Apps that open slice PRs (spec §8.5). */
 const CODER_BOTS = ['clawworks-local-coder[bot]', 'clawworks-claude-coder[bot]'];
 /**
- * A fix round may only push to an agent-owned slice PR (A7 on #23): open, same repo, opened
- * by a coder App, on a branch named agent/<issue>-local|claude. Returns a reason, or '' if OK.
- */
-/**
  * blackjack#131 (team v2.22): the open agent PRs a new slice PR supersedes. When the ladder moves a slice to its next
  * attempt and opens a new PR, the earlier attempt's PR stays open and holds a WIP slot. These are the ones to close:
  * open; not the new PR (`keep`); from this repo (a fork is never closed); on exactly the ladder's branch for this
@@ -1579,6 +1576,10 @@ function ownerChangesPlan({ pr, reviews = [], comments = [], owner = OWNER }) {
   return { reviewId: last.id, issue, impl };
 }
 
+/**
+ * A fix round may only push to an agent-owned slice PR (A7 on #23): open, same repo, opened
+ * by a coder App, on a branch named agent/<issue>-local|claude. Returns a reason, or '' if OK.
+ */
 function fixRoundRefusal(pr, repoFullName) {
   if (!pr || pr.state !== 'open') return 'PR is not open';
   if (!pr.head || !pr.head.repo || pr.head.repo.full_name !== repoFullName) return 'head is not in this repo';
@@ -1629,6 +1630,43 @@ function parseManualChecks(projectMd) {
   return out;
 }
 
+/**
+ * Is a manual check owed on issue n? (#1021.) SecurityClaw#2 and #48 sat in `status:releasing` waiting for Delmar's
+ * `ok` on a Kali VM check their specs named "QA (Delmar only, overlay `manual_checks`)", although none of their merged
+ * PRs (#26, #49, #92, #101, #110, #102) touched a path the overlay's `manual_checks` covers. Whether a check is owed is
+ * a fact about changed files. So a check holds an issue only when a merged PR that closes or names the issue, or closes
+ * one of its slices (`Part of #n`), owes it; a spec's or slice's prose never makes one owed.
+ * What a PR owes is worked out from its files against the overlay's checks (`checks`, from parseManualChecks: the same
+ * rule merge.yml's `gate.js manual-checks` uses), not only from A9's "Manual checks these hosts cannot run yet:" note:
+ * merge.yml posts that note best-effort (it only warns if the post fails), so a PR whose note was lost still owes its
+ * checks (#1122 rev-1). The note is the fallback, for a PR whose files weren't read (`files` absent).
+ * prs: [{ number, merged, body, files?: [path], notes: [{ user: { login }, body }] }]; slices: the numbers of issues
+ * `Part of #n`; checks: [{ re, message }]. Returns [{ check, pr }], one per check and PR, in PR order.
+ */
+const OWED_NOTE = /^Manual checks these hosts cannot run yet:[ \t]*$/m;
+const OWED_NOTE_BY = new Set([MERGE_BOT, 'github-actions[bot]']);   // merge.yml posts it as A9 (the same two the watcher reads)
+function owedNoteChecks(body) {
+  const m = OWED_NOTE.exec(String(body || ''));
+  if (!m) return [];
+  return String(body).slice(m.index + m[0].length).split('\n').map((l) => /^- (.+)$/.exec(l.trim())).filter(Boolean).map((x) => x[1].trim());
+}
+function owedChecksFor(n, prs = [], slices = [], checks = []) {
+  const own = new Set([Number(n), ...slices.map(Number)]);
+  const names = new RegExp(`(^|[^\\w/#])#${Number(n)}(?!\\d)`);   // "#2", not "#21", "x#2" or a URL path
+  const out = [];
+  const add = (check, pr) => { if (!out.some((o) => o.check === check && o.pr === pr)) out.push({ check, pr }); };
+  for (const p of [...prs].sort((a, b) => a.number - b.number)) {
+    if (!p.merged) continue;
+    if (!(closingIssues(p.body).some((i) => own.has(i)) || names.test(String(p.body || '')))) continue;
+    if (Array.isArray(p.files)) for (const c of checks) if (p.files.some((f) => c.re.test(f))) add(c.message, p.number);
+    for (const c of p.notes || []) {
+      if (!c.user || !OWED_NOTE_BY.has(c.user.login)) continue;   // anyone can write the words; only A9's note counts
+      for (const check of owedNoteChecks(c.body)) add(check, p.number);
+    }
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------- misc
 
 /** Parse "Rollback-of: <sha>" / "Main-guard-revert: <sha>" trailers. */
@@ -1654,6 +1692,48 @@ function digestStamp(body) {
 function digestDue(now = new Date(), lastStamp = null) {
   if (dublinHour(now) < 8) return false;
   return !lastStamp || lastStamp < dublinDate(now);
+}
+/**
+ * Does this scheduled sweep need the model (frugality, spec §1.1; H 2026-11-28: "Reduction of token usage should be a
+ * frugality goal for the whole team")? The hourly sweep ran the model every hour, whatever had happened: on 2026-11-28
+ * the orchestrator was 61% of the projects' Claude cost (142 runs a day, $0.38 each). A sweep acts on what changed, so
+ * one after an hour in which nothing changed, following a sweep that did its work, would only find what that one found.
+ * It is skipped when the previous sweep succeeded and, since it started:
+ *  - no issue or PR was updated, by anyone, the orchestrator included: it leaves its own actions' effects to the next
+ *    sweep, so a sweep that acted is always followed by one. Issues the watcher rewrites on its own clock (the digest,
+ *    `team-aging`, `team-waste`) don't count;
+ *  - no workflow run started or finished, apart from this workflow and the scheduled loops (LOOPS). A finished check is
+ *    a change the sweep acts on: it is how it sees a green PR. A project's own scheduled workflow (a nightly test, say)
+ *    counts too: its failure is real news (#785 rev-4);
+ * and it isn't the digest's run, nor a 6-hourly sweep (00, 06, 12, 18 Dublin), which always runs, for anything that
+ * changes with time alone (an ask's default, an aged item). Anything unread counts as a change: it never skips blind.
+ * prevStart: ISO start of the previous sweep (scheduled or dispatched), or null. prevConclusion: the conclusion of that
+ * run's `sweep` job (null while it runs). items: issues and PRs updated since then ({ number, updated_at, labels });
+ * runs: recent runs ({ name, path, event, created_at, updated_at, id }); self: this run's id.
+ */
+const SWEEP_IGNORE_LABELS = ['digest', 'team-aging', 'team-waste'];
+const SWEEP_LOOPS = /(^|\/)(main-guard|merge|retro|pool-canary)\.yml$/;   // the scheduled loops besides this one
+function sweepNeeded({ now = new Date(), prevStart = null, prevConclusion = null, items = null, runs = null, digest = false, self = null, everyHours = 6 } = {}) {
+  if (digest) return { run: true, why: 'the digest is due' };
+  if (dublinHour(now) % everyHours === 0) return { run: true, why: `the ${everyHours}-hourly sweep` };
+  if (!prevStart || !Array.isArray(items) || !Array.isArray(runs)) return { run: true, why: 'what changed since the last sweep could not be read' };
+  // The idle rule assumes the last sweep did its work (#781 review): one that failed, timed out or was cancelled before
+  // acting left that work undone, so this one runs the model whatever changed.
+  if (prevConclusion !== 'success') return { run: true, why: `the last sweep didn't finish (${prevConclusion || 'no result'})` };
+  const since = Date.parse(prevStart);
+  if (!Number.isFinite(since)) return { run: true, why: 'the last sweep\'s start could not be read' };
+  const labelsOf = (i) => (i.labels || []).map((l) => (typeof l === 'string' ? l : l && l.name));
+  const item = items.find((i) => !(Date.parse(i.updated_at) <= since) && !labelsOf(i).some((l) => SWEEP_IGNORE_LABELS.includes(l)));
+  if (item) return { run: true, why: `#${item.number} changed since the last sweep` };
+  // A scheduled loop's run (main-guard, merge, retro, the canary) is clockwork, whether GitHub's schedule started it or
+  // the watcher dispatched it in place of a missed one (schedules.js): what it changes shows up as an issue or PR
+  // change above. Only those loops: any other run, a project's own scheduled workflow included (#785 rev-4), or one
+  // started by an event (a push, a PR, a review), is a change the sweep acts on.
+  const clockwork = (r) => ['schedule', 'workflow_dispatch'].includes(r.event) && SWEEP_LOOPS.test(String(r.path || ''));
+  const run = runs.find((r) => String(r.id) !== String(self) && !/(^|\/)orchestrator\.yml$/.test(String(r.path || '')) && !clockwork(r)
+    && !(Date.parse(r.created_at) <= since && Date.parse(r.updated_at) <= since));
+  if (run) return { run: true, why: `the ${run.name || 'workflow'} run ${run.id} changed since the last sweep` };
+  return { run: false, why: `nothing changed since the last sweep (${prevStart})` };
 }
 /** Hour in Europe/Dublin: the daily digest runs at 08:00 (REQ-COORD-4). */
 function dublinHour(now = new Date()) {
@@ -1742,7 +1822,17 @@ function scrubAuth(e) {
   if (e && typeof e === 'object') { for (const k of ['message', 'stderr', 'stdout']) if (e[k]) try { e[k] = clean(e[k]); } catch {} if (e.stack) try { e.stack = clean(e.stack); } catch {} }
   return e;
 }
-const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+/**
+ * The environment that gives git the job's token for github.com, as an extra header (#718). Never `git -c
+ * http…extraheader=…`: a command's argv is readable by every local user in /proc/<pid>/cmdline, and the runners are
+ * shared hosts. git (2.31+) reads GIT_CONFIG_COUNT/KEY_n/VALUE_n as `-c` options; any pairs already set are kept.
+ */
+function gitAuthEnv(token, env = process.env) {
+  const n = Number.parseInt(env.GIT_CONFIG_COUNT, 10) || 0;
+  return { ...env, GIT_CONFIG_COUNT: String(n + 1), [`GIT_CONFIG_KEY_${n}`]: 'http.https://github.com/.extraheader',
+    [`GIT_CONFIG_VALUE_${n}`]: `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${token}`).toString('base64')}` };
+}
+const sleepSync =(ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 function withRetrySync(fn, { netRetries = BACKOFF.netTries, random = Math.random, sleep = sleepSync, log = (m) => console.error(m) } = {}) {
   for (let i = 0; ; i++) {
     try { return fn(); } catch (e) {
@@ -1756,7 +1846,8 @@ function withRetrySync(fn, { netRetries = BACKOFF.netTries, random = Math.random
 }
 
 module.exports = {
-  withRetrySync, NET_ERR, netReason, scrubAuth,
+  sweepNeeded, SWEEP_IGNORE_LABELS, SWEEP_LOOPS,
+  withRetrySync, NET_ERR, netReason, scrubAuth, gitAuthEnv,
   retryableCall, withRetry, STALE_CI_CONCLUSIONS, updateConflict,
   digestStamp, ownerUnassign, OWNER_ASK_LABELS, CONSOLE_APP_BOT,
   OWNER, GATE_BOT, MERGE_BOT, REQUIRED_STATUSES, REQUIRED_CHECK,
@@ -1766,5 +1857,5 @@ module.exports = {
   parseWaiveCommands, securityMarker, readSecurityMarker, uniqueFindingIds, inert, securityWaiverState,
   trustedStatuses, fixRoundFrom, FIX_ROUND_MARKER, fixRoundClaimWinner, claimRunLine, claimIsRun, runClaims, fromGateBot, roundCapPlan, roundCapFindings, QA_FIX_MARKER, QA_STUCK_MARKER, QA_LINE_REPLAN_MARKER, ownerChangesPlan, OWNER_CHANGES_MARKER, ROUND_CAP_MARKER, sourceLine, qaCoveredPrs, runnerLost, qaRetryAction, qaReportPlan, qaFence, qaOutputTail, qaSummaryFiles, qaSummaryBlocks, qaSummariesSection, releaseRetryAction, mergeVerdict, guardCommits, guardVerdict, guardPrNumber, revertTrailer, GUARD_MARKER, guardActiveFor,
   ladderEvidence, failingTestLines, patchSize, coderStop, evidenceBlock,
-  dublinHour, dublinDate, digestDue, decideFindings, applyRepro, carryOverRefusal, reviewRetryAction, ciRetryAction, modelNeverRan, parseLadderResume, MAX_NEVER_RAN, reviewRound, reviewedHead, roundKeepsPure, splitProposal, redactCredentials, a10ProposalOutcome, a10NothingPublished, A10_PUBLISHED_MARKER, templatePathFor, retargetPatch, declaredSpecTier, specApprovalDefaulted, isUsageLimited, execMessages, metricsRecord, metricsNotice, deniedTools, finalResult, nextRung, POLICY_RE, changedPaths, policyViolations, slicePolicyCheck, sliceConsoleReason, SLICE_CONSOLE_REASONS, sliceCheckResult, sliceCheckActions, SLICE_CHECK_BOTS, CODER_BOTS, fixRoundRefusal, supersededSlicePrs, closeSuperseded, parseManualChecks, t3Verdict,
+  dublinHour, dublinDate, digestDue, decideFindings, applyRepro, carryOverRefusal, reviewRetryAction, ciRetryAction, modelNeverRan, parseLadderResume, MAX_NEVER_RAN, reviewRound, reviewedHead, roundKeepsPure, splitProposal, redactCredentials, a10ProposalOutcome, a10NothingPublished, A10_PUBLISHED_MARKER, templatePathFor, retargetPatch, declaredSpecTier, specApprovalDefaulted, isUsageLimited, execMessages, metricsRecord, metricsNotice, deniedTools, finalResult, nextRung, POLICY_RE, changedPaths, policyViolations, slicePolicyCheck, sliceConsoleReason, SLICE_CONSOLE_REASONS, sliceCheckResult, sliceCheckActions, SLICE_CHECK_BOTS, CODER_BOTS, fixRoundRefusal, supersededSlicePrs, closeSuperseded, parseManualChecks, owedNoteChecks, owedChecksFor, t3Verdict,
 };

@@ -13,6 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       digest: { description: 'Write the daily digest now', type: boolean, default: false }
+      force: { description: 'Run the model even if nothing changed (the watcher nudging a stuck item)', type: boolean, default: false }
 permissions:
   contents: read
   issues: write
@@ -53,17 +54,25 @@ jobs:
           node -e '
             const G=require("./scripts/gates/lib.js"); const h=G.dublinHour();
             const sched=process.env.EV==="schedule";
-            console.log("run=true");   // 24x7 (spec v0.11)
             console.log("digest="+(process.env.DIGEST==="true"||(!process.env.DIGEST_UNREADABLE&&G.digestDue(new Date(), process.env.LAST_DIGEST||null))));
             console.log("today="+G.dublinDate());
             console.log("monday="+(new Intl.DateTimeFormat("en-GB",{timeZone:"Europe/Dublin",weekday:"short"}).format(new Date())==="Mon"));
-          ' >> "$GITHUB_OUTPUT"
+          ' > w.out
+          cat w.out >> "$GITHUB_OUTPUT"
+          # Frugality (spec §1.1): a scheduled or dispatched sweep runs the model only if something changed since the last
+          # one, or the digest or the 6-hourly sweep is due (gate.js sweep-check; lib.js sweepNeeded, tested). Events and
+          # forced dispatches always run. If the check itself fails, the model runs: it never skips blind.
+          if SC=$(node scripts/gates/gate.js sweep-check --digest "$(sed -n 's/^digest=//p' w.out)"); then
+            printf '%s\n' "$SC" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::sweep-check failed; running the model"; echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
           # Each read into a variable first: inside `echo "x=$(…)"` its status is lost and an empty answer is written (AI review on finance-insights#80).
           LEVEL=$(node scripts/gates/gate.js level)
           TH=$(retry gh issue list -R "$GITHUB_REPOSITORY" --label throttled --state open --json number -q length) || { echo "::warning::couldn't read the throttled issues"; TH=unknown; }
           echo "level=$LEVEL" >> "$GITHUB_OUTPUT"
           echo "throttled=$TH" >> "$GITHUB_OUTPUT"
-        env: { EV: "${{ github.event_name }}", DIGEST: "${{ inputs.digest }}", GITHUB_TOKEN: "${{ github.token }}" }
+        env: { EV: "${{ github.event_name }}", DIGEST: "${{ inputs.digest }}", FORCE: "${{ inputs.force }}", GITHUB_TOKEN: "${{ github.token }}" }
       - id: app   # this role's own GitHub identity (spec §8.5, REQ-ID-1)
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349   # v2.2.2, pinned (A7 sec-3 on #23)
         with:
@@ -100,7 +109,7 @@ jobs:
             If a throttled issue is open and a Claude run has succeeded since it was opened, close it with the throttled hours.
           claude_args: >-
             --append-system-prompt-file .claude/agents/orchestrator.md --model opus --max-turns 60
-            --allowedTools "Read,Grep,Glob,Bash(node scripts/gates/gate.js ladder-resume:*),Bash(node scripts/gates/gate.js slice-check --issue:*),Bash(gh issue list:*),Bash(gh issue view:*),Bash(gh issue comment:*),Bash(gh issue edit:*),Bash(gh issue create:*),Bash(gh issue close:*),Bash(gh pr list:*),Bash(gh pr view:*),Bash(gh pr checks:*),Bash(gh run list:*),Bash(gh run view:*),Bash(gh label list:*),Bash(gh workflow run implement.yml:*),Bash(gh workflow run spec-plan.yml:*),Bash(gh api -X GET:*),Bash(node scripts/gates/gate.js level)"
+            --allowedTools "Read,Grep,Glob,Bash(node scripts/gates/gate.js ladder-resume:*),Bash(node scripts/gates/gate.js slice-check --issue:*),Bash(node scripts/gates/gate.js owed-checks --issue:*),Bash(gh issue list:*),Bash(gh issue view:*),Bash(gh issue comment:*),Bash(gh issue edit:*),Bash(gh issue create:*),Bash(gh issue close:*),Bash(gh pr list:*),Bash(gh pr view:*),Bash(gh pr checks:*),Bash(gh run list:*),Bash(gh run view:*),Bash(gh label list:*),Bash(gh workflow run implement.yml:*),Bash(gh workflow run spec-plan.yml:*),Bash(gh api -X GET:*),Bash(node scripts/gates/gate.js level)"
             --disallowedTools "Read(~/actions-runner*/.credentials*),Read(~/actions-runner*/.runner),Read(~/actions-runner*/.env),Read(~/.claude/**),Read(//proc/**),Edit,Write,Bash(gh pr merge:*),Bash(gh pr review:*),Bash(git push:*),SendMessage,ListAgents"
       - name: Team metrics (REQ-OPS-14; no model, read by the health watcher)
         continue-on-error: true   # a metric never fails the job
