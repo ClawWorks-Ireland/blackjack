@@ -8,6 +8,11 @@
 // on main yet. That check is #229's to change, and #229 also calls ac2Gate from its AC2 and
 // adds the 'harness-late' and 'AC1 did not deal' reasons. Until #229 merges, a real run
 // judges 'fail' (this slice has no QA: line for that reason). Don't edit that check here.
+// AC3 (#273) goes through runGraceCheck as AC1 does: its detail carries outcome, reason,
+// pressMs, handledMs, attempts, history, closed, dealt and bet. A pass needs outcome
+// 'dealt-one', numeric pressMs and handledMs, closed true, dealt 1 and bet '10'; three late
+// presses fail with reason 'harness-late', which is tolerated. AC1b, AC5 and AC5b still
+// fail 3 late presses with the precondition text and attempts: 3.
 // Not shared with qa/lib/grace.js (#227 is editing it); GRACE_MS is repeated on purpose.
 
 const GRACE_MS = 500;
@@ -75,7 +80,8 @@ function toleratedFailure(key, check) {
   const d = detailOf(check);
   if (key === 'AC1') return d.reason === 'harness-late';
   if (key === 'AC2') return d.reason === 'AC1 did not deal';
-  if (['AC1b', 'AC3', 'AC5', 'AC5b'].includes(key)) {
+  if (key === 'AC3') return d.reason === 'harness-late';
+  if (['AC1b', 'AC5', 'AC5b'].includes(key)) {
     return d.precondition === 'press outside grace window' && d.attempts === 3;
   }
   return false;
@@ -97,7 +103,10 @@ function runVerdict(report) {
   if (all && errors.length === 0 && KEYS.every((k) => passed(found[k]))) {
     const ok = num(ac1.pressMs) && num(ac1.handledMs) && num(ac1.attempts) &&
       ac1.hit === 'panel' && ac1.closed === true && ac1.dealt === 1 && ac1.outcome === 'dealt-one';
-    return ok ? 'pass' : 'fail';
+    const ac3 = detailOf(found.AC3);
+    const ok3 = ac3.outcome === 'dealt-one' && num(ac3.pressMs) && num(ac3.handledMs) &&
+      ac3.closed === true && ac3.dealt === 1 && ac3.bet === '10';
+    return ok && ok3 ? 'pass' : 'fail';
   }
 
   if (all && errors.length === 0 && passed(found.AC4) && passed(found.AC6)) {

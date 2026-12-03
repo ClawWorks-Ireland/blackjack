@@ -20,11 +20,13 @@ const ok = (detail = {}) => ({ pass: true, detail });
 const bad = (detail = {}) => ({ pass: false, detail });
 const ac1Ok = { pressMs: 120.5, handledMs: 130.2, attempts: 1, hit: 'panel', closed: true, dealt: 1, outcome: 'dealt-one', reason: null };
 const late = { precondition: 'press outside grace window', attempts: 3, pressAt: 700 };
+const ac3Ok = { outcome: 'dealt-one', reason: null, pressMs: 120.5, handledMs: 130.2, attempts: 1, closed: true, dealt: 1, bet: '10', rebetOk: true };
+const ac3Late = { outcome: 'late', reason: 'harness-late', pressMs: 900, handledMs: 910, attempts: 3, closed: true, dealt: 1, bet: '10' };
 
 /** A report with every check passing; over replaces checks by key, extra adds to the report. */
 function report(over = {}, extra = {}) {
   const checks = {
-    AC1: ok(ac1Ok), AC1b: ok({}), AC2: ok({ reopened: true }), AC3: ok({}),
+    AC1: ok(ac1Ok), AC1b: ok({}), AC2: ok({ reopened: true }), AC3: ok(ac3Ok),
     AC4: ok({}), AC5: ok({}), AC5b: ok({}), AC6: ok({}), ...over,
   };
   const named = {};
@@ -68,16 +70,35 @@ test('b99-runs: runVerdict tolerates AC1 harness-late', () => {
   assert.equal(runVerdict(report({ AC1: ac1 }, { errors: ['HARNESS x'] })), 'fail');
 });
 
-test('b99-runs: runVerdict tolerates AC1b/AC3/AC5/AC5b pressed outside the grace window 3 times', () => {
-  for (const k of ['AC1b', 'AC3', 'AC5', 'AC5b']) {
+test('b99-runs: runVerdict tolerates AC1b/AC5/AC5b pressed outside the grace window 3 times', () => {
+  for (const k of ['AC1b', 'AC5', 'AC5b']) {
     assert.equal(runVerdict(report({ [k]: bad(late) })), 'tolerated', k);
     assert.equal(runVerdict(report({ [k]: bad({ attempts: 1 }) })), 'fail', k);
     assert.equal(runVerdict(report({ [k]: bad({ ...late, attempts: 2 }) })), 'fail', k);
     assert.equal(runVerdict(report({ [k]: bad({ ...late, precondition: 'other' }) })), 'fail', k);
   }
-  assert.equal(runVerdict(report({ AC1b: bad(late), AC3: bad(late), AC5: bad(late), AC5b: bad(late) })), 'tolerated');
-  assert.equal(runVerdict(report({ AC3: bad(late), AC5: bad({ stillOpen: false, dealt: 0 }) })), 'fail');
+  assert.equal(runVerdict(report({ AC1b: bad(late), AC3: bad(ac3Late), AC5: bad(late), AC5b: bad(late) })), 'tolerated');
+  assert.equal(runVerdict(report({ AC3: bad(ac3Late), AC5: bad({ stillOpen: false, dealt: 0 }) })), 'fail');
   assert.equal(runVerdict(report({ AC2: bad(late) })), 'fail');
+  // AC3 no longer writes the precondition text: the old rule does not tolerate it.
+  assert.equal(runVerdict(report({ AC3: bad(late) })), 'fail');
+});
+
+test('b99-runs: runVerdict tolerates AC3 harness-late', () => {
+  assert.equal(runVerdict(report({ AC3: bad({ reason: 'harness-late', attempts: 3 }) })), 'tolerated');
+  assert.equal(runVerdict(report({ AC3: bad(ac3Late) })), 'tolerated');
+  assert.equal(runVerdict(report({ AC3: bad({ ...ac3Late, reason: 'no-deal', outcome: 'no-deal' }) })), 'fail');
+  assert.equal(runVerdict(report({ AC3: bad({ ...ac3Late, reason: 'extra', outcome: 'dealt-one' }) })), 'fail');
+  assert.equal(runVerdict(report({ AC3: bad({ ...ac3Late, reason: 'not-open', outcome: 'not-open' }) })), 'fail');
+  assert.equal(runVerdict(report({ AC3: bad({ reason: 'no shoe report appeared (AC3)' }) })), 'fail');
+  assert.equal(runVerdict(report({ AC3: bad(ac3Late) }, { errors: ['HARNESS x'] })), 'fail');
+});
+
+test('b99-runs: runVerdict pass needs the AC3 timing fields', () => {
+  assert.equal(runVerdict(report({ AC3: ok(ac3Ok) })), 'pass');
+  for (const d of [{ handledMs: undefined }, { pressMs: undefined }, { pressMs: '1' }, { bet: '5' }, { dealt: 2 }, { closed: false }, { outcome: 'two-deals' }, { outcome: undefined }]) {
+    assert.equal(runVerdict(report({ AC3: ok({ ...ac3Ok, ...d }) })), 'fail', JSON.stringify(d));
+  }
 });
 
 test('b99-runs: runVerdict marks an in-window no-deal or two-deals on the panel as defect', () => {
@@ -117,7 +138,7 @@ test('b99-runs: runLines shows AC1 and AC2 detail and names the failing checks',
   const lines = runLines(2, 3, 'pass', report());
   assert.equal(lines.length, 1);
   assert.match(lines[0], /^run 2\/3: pass \| AC1 dealt-one null 120\.5 130\.2 panel true 1 1 \| AC2 pass undefined$/);
-  const tol = runLines(1, 3, 'tolerated', report({ AC3: bad(late) }));
+  const tol = runLines(1, 3, 'tolerated', report({ AC3: bad(ac3Late) }));
   assert.equal(tol.length, 2);
   assert.match(tol[1], /failed AC3 \(tolerated\)/);
   const none = runLines(1, 1, 'fail', null);
