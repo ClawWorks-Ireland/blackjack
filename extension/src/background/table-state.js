@@ -50,8 +50,44 @@ function withGameData(t, gameData) {
 
 const withCardsOut = (t, n) => (typeof n === 'number' ? { ...t, cardsOut: n } : t);
 
+// The cards of each owner of a table, in table order: the dealer, then each seat (all its hands together).
+// Dealer and seats are kept apart by the key prefix, so a seat never shares an owner with the dealer.
+function ownersOf(t) {
+  const owners = new Map([['d', t.dealer]]);
+  for (const s of t.seats) {
+    const key = `s${s.seat}`;
+    owners.set(key, [...(owners.get(key) ?? []), ...s.hands.flatMap((h) => h.cards)]);
+  }
+  return owners;
+}
+
+const keyOf = (c) => c.rank + c.suit;
+
+// The cards of `next` that `prev` did not already show, per owner (a multiset diff on rank + suit).
+function newCards(prev, next) {
+  const before = ownersOf(prev);
+  const added = [];
+  for (const [owner, cards] of ownersOf(next)) {
+    const held = new Map();
+    for (const c of before.get(owner) ?? []) held.set(keyOf(c), (held.get(keyOf(c)) ?? 0) + 1);
+    for (const c of cards) {
+      const n = held.get(keyOf(c)) ?? 0;
+      if (n > 0) held.set(keyOf(c), n - 1);
+      else added.push(c);
+    }
+  }
+  return added;
+}
+
 /** The table after one frame `{ platform, msg }`. Frames of unknown type, or without args, change nothing. */
 export function applyFrame(table, frame) {
+  const next = nextTable(table, frame);
+  if (next === table) return table;
+  const reshuffled = typeof table.cardsOut === 'number' && typeof next.cardsOut === 'number' && next.cardsOut < table.cardsOut;
+  return { ...next, seen: [...(reshuffled ? [] : table.seen), ...newCards(table, next)] };
+}
+
+function nextTable(table, frame) {
   const msg = frame?.msg;
   const args = msg?.args;
   if (typeof msg?.type !== 'string' || !args) return table;

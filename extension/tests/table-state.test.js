@@ -131,11 +131,3 @@ test('applyFrame does not mutate its input', () => {
   applyFrame(emptyTable(), F.dealerReveals);
   assert.deepEqual(F.dealerReveals, snapshot);
 });
-
-test('seen stays empty', () => {
-  let t = emptyTable();
-  for (const f of Object.values(F)) {
-    t = applyFrame(t, f);
-    assert.deepEqual(t.seen, []);
-  }
-});
