@@ -8,6 +8,8 @@ const EXT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const NAMES = [
   'cardValue', 'handValue', 'isBlackjack', 'isSoft', 'recommend', 'basicStrategy', 'insuranceAdvice',
   'tagOf', 'trueCount', 'runningCount', 'suggestedBet', 'settle', 'dealerShouldHit', 'dealerPlay', 'shuffle',
+  // The old package's rule names (extension/IMPORT.md).
+  'handTotal', 'betSizing', 'HiLoCounter',
 ];
 const ALT = NAMES.join('|');
 const PATTERNS = [
@@ -15,6 +17,7 @@ const PATTERNS = [
   [new RegExp(`\\b(${ALT})\\s*[:=]\\s*(async\\s+)?function\\b`), 'assigns a function to'],
   [new RegExp(`\\b(${ALT})\\s*[:=]\\s*(async\\s*)?(\\([^)]*\\)|[\\w$]+)\\s*=>`), 'assigns an arrow function to'],
   [new RegExp(`^\\s*(async\\s+)?(static\\s+)?(${ALT})\\s*\\([^)]*\\)\\s*\\{`, 'm'), 'defines a method named'],
+  [new RegExp(`\\bclass\\s+(${ALT})\\b`), 'declares a class'],
 ];
 
 /** The reasons a source text breaks the no-rules rule. */
@@ -45,6 +48,8 @@ test('the checker flags rule code', () => {
   assert.notDeepEqual(ruleFindings('const trueCount = (r, d) => r / d'), []);
   assert.notDeepEqual(ruleFindings('settle(hand) {'), []);
   assert.notDeepEqual(ruleFindings('Math.random()'), []);
+  assert.notDeepEqual(ruleFindings('class HiLoCounter {'), []);
+  assert.notDeepEqual(ruleFindings('function handTotal(cards) {}'), []);
   assert.deepEqual(ruleFindings("import { advise } from './advice.js'"), []);
 });
 
