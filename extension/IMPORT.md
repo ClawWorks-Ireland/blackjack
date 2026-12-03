@@ -1,8 +1,10 @@
 `packages/casino-advisor/` at ClawWorks-Ireland/botversusbot.com@984883c, moved by #198.
 
+This file is a map of the **source package**, not of this directory. No file listed here has been copied into `extension/` (slice #270 copies nothing). Every path, line count and `file:line` below refers to the source package at that commit, and every "package" below means that source package. `extension/` itself holds only `engine/`, `package.json`, `scripts/embed-engine.js`, `tests/` and this file. In particular, `extension/package.json` here is a different, minimal file from the source `package.json` described in the first table.
+
 ## Files
 
-| Path | Lines | Kind | What it does; imports |
+| Path (relative to the source package) | Lines | Kind | What it does; imports |
 | --- | --- | --- | --- |
 | `manifest.json` | 67 | browser | MV3 manifest "Casino Advisor" 0.1.0: permissions, host permissions, service worker (module), two content scripts, side panel, action and icons. Imports none. |
 | `package.json` | 15 | doc | npm metadata: `"type": "module"`, scripts `test` (node --test on both test files), `test:engine`, `test:sim`, `sim` (`node simulator.js`); no dependencies. Imports none. |
@@ -85,7 +87,7 @@ The extension itself reads no setting: no file in the package calls `chrome.stor
 
 ## Manifest references
 
-| Path named in `manifest.json` | Line | Exists in package |
+| Path named in the source `manifest.json` | Line | Exists in the source package (not in `extension/`) |
 | --- | --- | --- |
 | `src/background/service-worker.js` | 20 | yes |
 | `src/content/inject.js` | 32 | yes |
@@ -96,6 +98,8 @@ The extension itself reads no setting: no file in the package calls `chrome.stor
 | `icons/icon128.png` | 58, 64 | no (no `icons/` directory) |
 
 ## Findings from PR 269
+
+All `file:line` references in this section point into the source package at 984883c, not into `extension/`.
 
 1. `manifest.json` references `icons/icon*.png`, and the package has no `icons/` directory: at `manifest.json:56-58` and `manifest.json:62-64`; the package has no `icons/` directory.
 2. The Hi-Lo counter is never fed any cards: at `src/background/service-worker.js:40` (the counter is created) and `:54`, `:81`, `:121` (the only calls on it are `syncShoeCardsOut`); `service-worker.js` never calls `addCard` or `addCards`. Only the simulator feeds the counter, at `src/sim/game.js:165`, `:269`, `:317`, `:353`, `:398`.
