@@ -14,7 +14,18 @@ cd "$(git rev-parse --show-toplevel)"
 [ -z "$(git status --porcelain)" ] || { echo "working tree not clean" >&2; exit 1; }
 start=$(date +%s)
 TOKEN="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
-gitnet() { if [ -n "$TOKEN" ]; then git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)" "$@"; else git "$@"; fi; }
+# The header goes in git's environment (GIT_CONFIG_COUNT/KEY_n/VALUE_n, after any pairs already set), never its argv:
+# /proc/<pid>/cmdline is readable by every user on a shared runner (#718, #885). printf is a builtin and base64 reads
+# stdin, so the token is on no command line. The subshell keeps the variables to this one git call.
+gitnet() {
+  if [ -z "$TOKEN" ]; then git "$@"; return; fi
+  (
+    n="${GIT_CONFIG_COUNT:-0}"; [[ "$n" =~ ^(0|[1-9][0-9]*)$ ]] || n=0
+    hdr="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+    export GIT_CONFIG_COUNT=$((n + 1)) "GIT_CONFIG_KEY_$n=http.https://github.com/.extraheader" "GIT_CONFIG_VALUE_$n=$hdr"
+    git "$@"
+  )
+}
 gitnet fetch -q origin main
 git checkout -q -B main origin/main
 if [ -n "${ROLLBACK_SKIP_TEST:-}" ] && [ -z "${ROLLBACK_EXPECT_MAIN:-}" ]; then

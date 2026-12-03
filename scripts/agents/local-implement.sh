@@ -38,9 +38,12 @@ if [ "$LOCAL_MODEL" != "qwen3.5:9b" ]; then
   sed "s/qwen3\.5:9b/$LOCAL_MODEL/g" "$BASE/.agents/local-harness/settings.json" > "$SETTINGS"
 fi
 
+# A slice's Source: repo is unpacked outside the worktree (blackjack#248), so the model may read it there.
+ADD_DIR=(); if [ -n "${SOURCE_DIR:-}" ] && [ -d "$SOURCE_DIR" ]; then ADD_DIR=(--add-dir "$SOURCE_DIR"); fi
+
 cd "$WT"
 timeout "${LOCAL_TIMEOUT_MIN}m" claude -p "$(cat "$PROMPT_FILE")" \
-  --settings "$SETTINGS" \
+  --settings "$SETTINGS" ${ADD_DIR[@]+"${ADD_DIR[@]}"} \
   --system-prompt "$(sed -n '/^## System prompt/,$p' "$BASE/.agents/local-implementer.md")" \
   --tools "Read,Edit,Write,Bash,Grep,Glob" --disable-slash-commands --strict-mcp-config \
   --model "$LOCAL_MODEL" \

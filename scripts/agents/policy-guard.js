@@ -32,6 +32,78 @@ const REPARSERS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'fish', 'eval', '
 // --import) name files, so `npx jest -c x` or `node --import tsx --test` are fine (template#12 review).
 const INLINE_CODE = /^(?:-e|-p|-pe|--eval|--print)(?:=|$)/;
 const NODE_LIKE = /^(?:node|nodejs|deno|bun|tsx|ts-node)$/;
+// A shell or Python given a project file to run (`sh scripts/test.sh`, `venv/bin/python -m pytest`)
+// reads no code from the command line, but every one was refused as a re-parser: 59 of SecurityClaw's
+// implementer's 71 refused calls a day were its own test_tools (template#263). #392 and #516 let them
+// through by parsing a shell or Python anywhere in a line, and nine review rounds each found a new way
+// to hide inline code from that parse (an option value or a redirect's fd number read as the file,
+// a pipe into a group, `set -a`, `pylint --init-hook`). So this accepts only a whole command of one
+// fixed shape, which leaves nothing to parse around: the interpreter, a few value-less options, then a
+// regular file inside the project or `-m` an allowed module, then plain words. No separator, pipe,
+// redirect (but a trailing `2>&1`), assignment, $, backtick, glob or `~` anywhere; anything else stays a
+// re-parser. Env from an earlier Bash call doesn't carry over (each runs in a new shell), so `set -a`
+// or `export` elsewhere can't reach it. A project file can do anything, but so can the tests it runs:
+// the guard is about code the model hides in the command line (REQ-CFG-3).
+const PLAIN_WORD = /^(?:[\w./=:@,+%-]|'[^'\n]*'|"[^"$`\\!\n]*")+$/;   // unquoted safe chars, or quotes with nothing to expand
+const RUN_SHELL = /^(?:sh|bash|dash)$/;
+const RUN_SHELL_OPTS = /^-[eux]+$/;   // errexit, nounset, xtrace: no value, no stdin, no inline code
+const RUN_PYTHON = /^python(?:3(?:\.\d+)?)?$/;
+const RUN_PY_OPTS = /^-[BEIsuq]+$/;   // no value and no code; c, i, m-glued, W, X and the rest refuse
+// `-m` only for modules that can't run code or a program given on the command line. Left out: timeit,
+// pdb, code, cProfile, trace, runpy, coverage (`coverage run -m timeit '…'`), pylint (`--init-hook=code`,
+// #516 review) and unittest (`-m unittest os.environ.copy` calls the name and prints what it returns).
+// Each kept module's options were checked for one that names code or a program to run (#1049 review):
+// pip's `config edit --editor 'sh -c …'` runs a shell string, so pip is held to PIP_SUBCOMMANDS, right
+// after `pip`, and an `--editor` word refuses anywhere; mypy's `--python-executable` runs the program
+// it's given, so it refuses (with its argparse abbreviations). The rest only name modules or files:
+// pytest's `-p` and `--pdbcls` import a module by name, flake8's and isort's plugins are installed
+// packages, ruff's `--config` is TOML, mypy's plugins come from its config file; black and venv have none.
+const RUN_MODULES = new Set(['pytest', 'pip', 'venv', 'mypy', 'ruff', 'black', 'flake8', 'isort']);
+const PIP_SUBCOMMANDS = new Set(['install', 'list', 'show', 'freeze', 'check']);   // none takes an editor or a program
+// A long option or an unambiguous prefix of it (optparse and argparse accept `--edi`, `--python-exec`).
+const longOpt = (w, full, min) => { const o = w.split('=')[0]; return o.length >= min && full.startsWith(o); };
+const RUNS_PROGRAM = (w) => longOpt(w, '--editor', 4) || longOpt(w, '--python-executable', 10);
+const under = (p, r) => p !== r && `${p}/`.startsWith(`${r}/`);
+/** An existing regular file inside the project: not /dev/stdin, /proc/self/fd/0, a symlink out, or not there yet. */
+function projectFile(f, cwd, root) {
+  if (!f || f.startsWith('-')) return false;
+  const abs = path.resolve(cwd, f);
+  if (!under(abs, root)) return false;
+  let rootReal = root; try { rootReal = fs.realpathSync(root); } catch { /* not on this machine */ }
+  let real; try { real = fs.realpathSync(abs); } catch { return false; }   // missing (a file made later in the line would be anything)
+  if (!under(real, root) && !under(real, rootReal)) return false;
+  try { return fs.statSync(real).isFile(); } catch { return false; }
+}
+/** Is the whole command just a shell or Python running a project file (or an allowed `-m` module)? */
+function plainRun(cmd, cwd, root) {
+  if (/[\n\r]/.test(cmd)) return false;
+  const TOKEN = /(?:[^\s'"]|'[^']*'|"[^"]*")+/g;
+  if (cmd.replace(TOKEN, '').trim()) return false;   // an unclosed quote
+  const raw = cmd.match(TOKEN) || [];
+  if (raw[raw.length - 1] === '2>&1') raw.pop();   // stderr into stdout: changes nothing the guard reads
+  if (!raw.length || !raw.every((w) => PLAIN_WORD.test(w))) return false;
+  const words = raw.map((w) => w.replace(/'([^']*)'|"([^"]*)"/g, '$1$2'));
+  // a URL (`pip install pkg@file:///proc/…`) is a path the secret check can't see; an option that names a program runs it
+  if (words.some((w) => w.includes(':/') || RUNS_PROGRAM(w))) return false;
+  const [w0, ...rest] = words;
+  let i = 0;
+  if (RUN_SHELL.test(w0)) {
+    while (rest[i] && RUN_SHELL_OPTS.test(rest[i])) i++;
+    return projectFile(rest[i], cwd, root);
+  }
+  // python, python3, python3.12 on the PATH, or the project's own venv/bin/python (a link out of the project, so judged by where it sits)
+  const py = RUN_PYTHON.test(w0) || (w0.includes('/') && RUN_PYTHON.test(path.basename(w0)) && under(path.resolve(cwd, w0), root));
+  if (!py) return false;
+  while (rest[i] && RUN_PY_OPTS.test(rest[i])) i++;
+  if (rest[i] === '-m') {
+    const mod = rest[i + 1];
+    if (!RUN_MODULES.has(mod)) return false;
+    return mod !== 'pip' || PIP_SUBCOMMANDS.has(rest[i + 2]);   // `pip config edit`, `pip --isolated config …`: refused
+  }
+  return projectFile(rest[i], cwd, root);
+}
+// Shell reserved words that start a simple command but aren't it: `then bash -c …`, `{ python3; }` (#516 review).
+const RESERVED = /^(?:if|then|else|elif|do|while|until|!|\{|\}|fi|done|esac|coproc)$/;
 // Prefix commands that just run the next word (with their own options): look through them.
 const WRAPPERS = { timeout: 1, nice: 0, stdbuf: 0, nohup: 0, ionice: 0, time: 0 };   // value: positional args before the command
 
@@ -175,7 +247,12 @@ function hidesArgs(cmd) {
   // A command that re-parses a string (bash -c '…', eval, xargs, find -exec) or runs inline code
   // (node -e, python -c): single-quoted text there is code, so the guard refuses it.
   for (const ws of shellWords(c)) {
-    let i = 0; while (i < ws.length && /^[A-Za-z_]\w*=/.test(ws[i].text)) i++;   // leading VAR=value words
+    let i = 0;
+    for (let n = -1; n !== i;) {   // leading reserved words, `function NAME` and VAR=value words, in any order
+      n = i;
+      while (i < ws.length && (RESERVED.test(ws[i].text) || /^[A-Za-z_]\w*=/.test(ws[i].text))) i++;
+      if (ws[i] && ws[i].text === 'function') i += 2;
+    }
     // look through wrappers: `timeout 300 npm test`, `nice -n 5 node x`
     for (let guard = 0; ws[i] && path.basename(ws[i].text) in WRAPPERS && guard < 5; guard++) {
       const pos = WRAPPERS[path.basename(ws[i].text)]; i++;
@@ -240,7 +317,7 @@ process.stdin.on('end', () => {
   }
   if (ev.tool_name === 'Bash') {
     const c = String(t.command || '');
-    if (hidesArgs(c)) block('the guard must be able to read the whole command: no $( ), backticks, <( ), bash -c/eval/xargs/env, or inline code (node -e). Write paths and values out literally');
+    if (!plainRun(c, cwd, root) && hidesArgs(c)) block('the guard must be able to read the whole command: no $( ), backticks, <( ), bash -c/eval/xargs/env, or inline code (node -e, python -c). A shell or Python may run a project file only as the whole command (sh scripts/x.sh, venv/bin/python -m pytest -q), with nothing piped, redirected or set around it. Write paths and values out literally');
     if (bashReadsSecret(c, cwd, root)) block('runner credentials, Claude config and /proc are not readable by models');
     if (JOB && ghReadsFile(c)) block('gh flags that read local files (--body-file, --input, -F file) are not allowed; pass text with --body');
   }

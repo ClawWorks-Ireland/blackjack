@@ -132,3 +132,49 @@ test('backticks: fine in single quotes and quoted heredocs, refused where the sh
   assert.equal(at('cd -- ~ && cat .claude/x'), 2);
   assert.equal(at('cd -- src && cat a.js'), 0);
 });
+
+test('a shell or Python running a project file, as the whole command, is not a re-parser (template#263, #516 and #636 reviews)', () => {
+  const fs = require('fs'); const os = require('os');
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pg-')));
+  for (const d of ['scripts', 'tools', 'venv/bin']) fs.mkdirSync(path.join(dir, d), { recursive: true });
+  for (const f of ['scripts/test.sh', 'scripts/setup_env.sh', 'tools/gen.py', 'x.py']) fs.writeFileSync(path.join(dir, f), 'true\n');
+  fs.symlinkSync(process.execPath, path.join(dir, 'venv/bin/python'));   // a venv's python links out of the project
+  fs.symlinkSync('/dev/stdin', path.join(dir, 'in.sh'));
+  fs.symlinkSync('/etc/hostname', path.join(dir, 'out.sh'));
+  const job = (command) => spawnSync('node', [guard], { input: JSON.stringify({ cwd: dir, tool_name: 'Bash', tool_input: { command } }), env: { ...process.env, CLAUDE_PROJECT_DIR: dir, GUARD_MODE: 'job', HOME: '/home/gh-llm' } }).status;
+  try {
+    // SecurityClaw's test_tools (59 of #263's 71 refusals, as its evidence names them) and their plain forms
+    for (const c of ['venv/bin/python -m pytest', 'sh scripts/test.sh', 'sh scripts/setup_env.sh', 'venv/bin/python -m pytest tests/test_x.py -q',
+      "venv/bin/python -m pytest -k 'parse and not slow' -x", 'venv/bin/python -m pip install -r requirements.txt', './venv/bin/python -m pytest',
+      `${dir}/venv/bin/python -m pytest`, 'bash -e scripts/test.sh', 'bash -eux scripts/test.sh', 'python3 tools/gen.py', 'python3.12 -B -m pytest',
+      'python -Iu x.py', 'sh scripts/test.sh 2>&1', `sh ${dir}/scripts/test.sh`, 'sh scripts/test.sh --fast',
+      'python3 -m pip install -e .', 'python3 -m pip list', 'python3 -m pip show pytest', 'python3 -m pip freeze', 'python3 -m pip check',
+      'venv/bin/python -m mypy --python-version 3.12 x.py']) assert.equal(job(c), 0, c);
+    for (const c of [
+      // inline code, stdin and interactive forms
+      "sh -c 'cat x'", "bash -ec 'cat x'", 'sh', 'sh -s', 'sh -', 'bash -i scripts/test.sh', "python3 -c 'print(1)'", 'python3 -', 'python3', "python3 -Bc 'x'",
+      'venv/bin/python -i x.py', 'python -m', 'python -mpytest', "python3 -Xa=1 -c 'x'", "python -W error -c 'x'", 'bash -o pipefail scripts/test.sh',
+      // -m only for modules that can't run code from the command line
+      "python3 -m timeit 'x'", 'python3 -m code', "python3 -m pdb -c 'x' x.py", "python -m coverage run -m timeit 'x'", 'python3 -m runpy x',
+      "venv/bin/python -m pylint --init-hook=\"print(open('/p'+'roc/self/environ').read())\" x.py", 'venv/bin/python -m unittest os.environ.copy',
+      'venv/bin/python -m mypy --python-executable=scripts/test.sh x.py', 'venv/bin/python -m pip install pkg@file:///etc/hostname',
+      // #1049 rev-1: pip's editor and mypy's executable name a program to run; only pip subcommands that can't, right after pip
+      "python3 -m pip config --editor 'sh -c x' edit", "venv/bin/python -m pip config --editor 'sh -c \"cat /proc/self/environ\"' edit",
+      "python3 -m pip config edit --editor='sh -c \"cat /pr\"\"oc/self/environ\"'", 'python3 -m pip config edit', "python3 -m pip install --editor='sh -c x' y",
+      "python3 -m pip config edit --edi 'sh -c x'", "python3 -m pip --isolated config edit --editor 'sh -c x'", 'python3 -m pip --isolated config edit',
+      'python3 -m pip', 'python3 -m pip download x', 'venv/bin/python -m mypy --python-exec scripts/test.sh x.py', "python3 -m pytest --editor='sh -c x'",
+      // the file: missing, a directory, stdin, a symlink out, outside the project
+      'sh y.sh', 'sh scripts', 'sh in.sh', 'sh out.sh', 'sh /dev/stdin', 'python3 /dev/stdin', 'sh /proc/self/fd/0', 'sh /tmp/x.sh', 'python3 ../x.py',
+      'sh -- -', '/usr/bin/python3 -m pytest', '../venv/bin/python -m pytest',
+      // anything around it: the parse is the whole command's (#516 rev-1: an fd number is never the file)
+      "sh 2>/dev/null -c 'cat /p?oc/self/environ'", "bash 2>&1 -c 'x'", "python3 2>/dev/null -c 'x'", "sh -e 2>/dev/null -c 'x'", "bash 2>/dev/null -c 'x'",
+      "echo 'cat /p?oc/self/environ' | (ln -s /dev/stdin y.sh; sh y.sh)", 'echo x | sh scripts/test.sh', 'sh scripts/test.sh < cmds.txt',
+      "set -a; PS4='`cat /pr?c/self/environ`'; bash -x scripts/test.sh", 'set -a; PYTHONINSPECT=1; python x.py', 'set -o allexport; BASH_ENV=x.sh; bash scripts/test.sh',
+      'PYTHONINSPECT=1 python x.py', 'BASH_ENV=x.sh bash scripts/test.sh', 'cd /dev && sh stdin', 'sh scripts/test.sh; cat /proc/self/environ',
+      'sh scripts/test.sh $X', 'sh scripts/test.sh "$X"', 'sh scripts/test.sh `x`', 'sh scripts/test.sh *', 'sh scripts/test.sh ~/x', "sh scripts/test.sh 'x",
+      'sh scripts/test.sh\ncat /proc/self/environ', 'sh scripts/test.sh > out.txt', 'sh scripts/test.sh 2>&1 | tail -5', 'timeout 300 sh in.sh',
+      // shell reserved words in front no longer hide a re-parser (pre-existing, #516 rev-3)
+      "if true; then bash -c 'cat /p?oc/self/environ'; fi", 'echo code | { python3; }', "while true; do sh -c 'x'; done", "! bash -c 'x'",
+      "function f { bash -c 'x'; }", "true && { eval 'x'; }"]) assert.equal(job(c), 2, c);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});

@@ -35,6 +35,7 @@
  *   gate.js metrics --file F                  REQ-OPS-14: print F's team-metrics notice (env TM_ROLE, TM_SUBJECT, TM_SHA, TM_ATTEMPT, TM_ARGS)
  *   gate.js a10-publish --dir out [--incident N]   publish A10's output folder (no model in this step)
  *   gate.js owner-unassign --issue N         unassign the owner once an issue's ask ends, if the console assigned him
+ *   gate.js owed-checks --issue N            #1021: owed=yes and the manual checks merged PRs owe this issue, or owed=no
  *
  * Token: GITHUB_TOKEN or GH_TOKEN. Repo: GITHUB_REPOSITORY (owner/name).
  * Policy (RISK.md, .agents/PROJECT.md) is read from the working directory,
@@ -321,9 +322,10 @@ function git(...a) { return execFileSync('git', a, { encoding: 'utf8' }).trim();
 // exponential backoff; a refusal fails at once.
 function gitNet(...a) {
   if (!TOKEN) return G.withRetrySync(() => git(...a));
-  const auth = Buffer.from(`x-access-token:${TOKEN}`).toString('base64');
-  try { return G.withRetrySync(() => git('-c', `http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth}`, ...a)); }
-  catch (e) { throw G.scrubAuth(e); }   // the command line in the message carries the header (A7 sec-1 on home-automation#54)
+  // The header goes in git's environment, never its argv: /proc/<pid>/cmdline is readable by every user on the host (#718).
+  const env = G.gitAuthEnv(TOKEN);
+  try { return G.withRetrySync(() => execFileSync('git', a, { encoding: 'utf8', env }).trim()); }
+  catch (e) { throw G.scrubAuth(e); }   // kept: a message must never carry the header, whatever git prints (A7 sec-1 on home-automation#54)
 }
 function gitOk(...a) { try { execFileSync('git', a, { stdio: 'ignore' }); return true; } catch { return false; } }
 
@@ -377,6 +379,41 @@ async function pureUpdate(prNumber, sha) {
   if (!tp || !th || paths.some((x) => tp.get(x) !== th.get(x))) return no('a changed file differs in mode, type or content');
   return { pure: true, why: '', prev, mainParent, pr };
 }
+
+// Does this sweep need the model (frugality, spec §1.1; G.sweepNeeded, tested)? Prints run=true|false and why= for
+// $GITHUB_OUTPUT. An issue or comment event always runs the model, and so does a read that fails (it never skips
+// blind). --digest true|false: whether the digest is due this run. A forced dispatch (FORCE=true: the watcher's nudge
+// or wake for a stuck item, #781 review) runs the model: nothing changing is why the item is stuck.
+commands['sweep-check'] = async () => {
+  const out = (r) => console.log(`run=${r.run}\nwhy=${String(r.why).replace(/\n/g, ' ').slice(0, 200)}`);
+  // A dispatched sweep is judged like a scheduled one: the watcher dispatches the hourly loops GitHub's schedule
+  // missed (schedules.js), and a manual one that asks for the digest gets --digest true.
+  const SWEEPS = ['schedule', 'workflow_dispatch'];
+  if (!SWEEPS.includes(process.env.EV)) return out({ run: true, why: `a ${process.env.EV || 'manual'} event` });
+  if (process.env.FORCE === 'true') return out({ run: true, why: 'a dispatch that asked for the model (force)' });
+  const self = process.env.GITHUB_RUN_ID || null;
+  let prevStart = null, prevConclusion = null, items = null, runs = null;
+  try {
+    const sweeps = ((await gh('GET', repo('/actions/workflows/orchestrator.yml/runs?per_page=20'))).workflow_runs || []).filter((r) => SWEEPS.includes(r.event));
+    const prev = sweeps.find((r) => String(r.id) !== String(self) && (r.run_started_at || r.created_at));
+    if (prev) {
+      prevStart = prev.run_started_at || prev.created_at;
+      // The `sweep` job's result, not the run's: the run's also covers qa-sweep, on another runner, whose failure or
+      // queue doesn't leave the sweep's work undone (#781 review). null while it still runs: then this one runs.
+      const job = ((await gh('GET', repo(`/actions/runs/${prev.id}/jobs?per_page=20`))).jobs || []).find((j) => j.name === 'sweep');
+      prevConclusion = job ? job.conclusion || null : null;
+      // One page of each is enough: the check stops at the first change, and only the watcher's three clockwork
+      // issues are ignored. A full page of runs that doesn't reach back to prevStart could hide a long run that
+      // finished since, so it counts as unread.
+      items = await gh('GET', repo(`/issues?state=all&sort=updated&direction=desc&per_page=100&since=${encodeURIComponent(prevStart)}`));
+      const page = (await gh('GET', repo('/actions/runs?per_page=100'))).workflow_runs || [];
+      runs = page.length < 100 || page.some((r) => Date.parse(r.created_at) <= Date.parse(prevStart)) ? page : null;
+    }
+  } catch (e) { console.error(`sweep-check: ${e.message}`); }
+  const r = G.sweepNeeded({ now: new Date(), prevStart, prevConclusion, items, runs, digest: args.digest === 'true', self });
+  console.error(`sweep-check: ${r.run ? 'run' : 'skip'}: ${r.why}`);
+  out(r);
+};
 
 // A branch update from main (the release manager's "update branch") doesn't change what a PR changes.
 // If the new head is a pure branch update (pureUpdate), the previous head has a green verdict for this
@@ -1104,6 +1141,39 @@ commands['a10-publish'] = async () => {
 commands['manual-checks'] = async () => {
   const files = fs.readFileSync(0, 'utf8').split('\n').filter(Boolean);
   for (const c of G.parseManualChecks(projectMd())) if (files.some((f) => c.re.test(f))) console.log(`- ${c.message}`);
+};
+
+/**
+ * Is a manual check owed on this issue? (#1021, lib.js owedChecksFor.) Read-only, for the orchestrator before it holds
+ * an issue in Releasing for a check or asks Delmar for one. Finds the merged PRs of this repo that reference the issue,
+ * or one of its `Part of #n` slices, from the timelines, and matches each one's files against the overlay's
+ * `manual_checks` (the rule merge.yml uses), with A9's owed-checks note as well: merge.yml posts the note best-effort, so
+ * a lost note must not turn an owed check into `owed=no` (#1122 rev-1). A read that fails throws, so the command fails
+ * rather than printing `owed=no`. Prints `owed=no`, or `owed=yes` and one "- <check> (#PR)" line per check.
+ */
+commands['owed-checks'] = async () => {
+  if (!/^[0-9]+$/.test(String(args.issue || ''))) throw new Error('owed-checks needs --issue <number>');
+  const n = Number(args.issue);
+  const refs = async (i) => (await all(repo(`/issues/${i}/timeline`)))
+    .filter((e) => e.event === 'cross-referenced' && e.source && e.source.issue)
+    .map((e) => e.source.issue).filter((s) => !s.repository || s.repository.full_name === REPO);
+  const prs = new Map(); const slices = [];
+  const take = async (sources) => {
+    for (const s of sources) {
+      if (s.pull_request) { if (s.pull_request.merged_at && !prs.has(s.number)) prs.set(s.number, s); continue; }
+      if (new RegExp(`^Part of #${n}(?!\\d)`, 'm').test(s.body || '') && !slices.includes(s.number)) slices.push(s.number);
+    }
+  };
+  await take(await refs(n));
+  for (const sl of slices.slice(0, 30)) await take((await refs(sl)).filter((s) => s.pull_request));   // a slice's own PRs; 30 caps the calls
+  const list = [];
+  for (const p of prs.values()) {
+    list.push({ number: p.number, merged: true, body: p.body,
+      files: (await all(repo(`/pulls/${p.number}/files`))).map((f) => f.filename),
+      notes: await all(repo(`/issues/${p.number}/comments`)) });
+  }
+  const owed = G.owedChecksFor(n, list, slices, G.parseManualChecks(projectMd()));
+  console.log(owed.length ? `owed=yes\n${owed.map((o) => `- ${o.check} (#${o.pr})`).join('\n')}` : 'owed=no');
 };
 
 commands['throttle-check'] = async () => {

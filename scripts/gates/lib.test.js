@@ -396,6 +396,51 @@ test('manual checks come from the overlay as "<path regex> => <message>"', () =>
   assert.deepEqual(G.parseManualChecks(md3).map((x) => x.message), ["don't skip this"]);
 });
 
+test('#1021: a manual check is owed only by A9\'s note on a merged PR, never by a spec\'s prose (SecurityClaw#2, #48)', () => {
+  // SecurityClaw's overlay entries, as in projects/SecurityClaw/PROJECT.md on 2026-11-30.
+  const overlay = 'manual_checks:\n  - ^(workers/|kali-mastery/scripts/) => runs on the Windows PC or the Kali VM: Delmar checks it there\n' +
+    '  - ^(skills/|kali-mastery/skills/|tools/) => a scanning or submission tool: the team only tested it offline; Delmar confirms it against a target he is authorised to test before using it in a hunt\nowner_login: x\n';
+  const checks = G.parseManualChecks(overlay);
+  const owedBy = (files) => checks.filter((c) => files.some((f) => c.re.test(f))).map((c) => c.message);
+  // The real artefact: #2's and #48's PRs changed campaign-manager/ and scripts/run_campaign.py, so merge.yml posted no note.
+  assert.deepEqual(owedBy(['campaign-manager/campaign_director_cli.py', 'campaign-manager/engine.py', 'scripts/run_campaign.py', 'tests/test_campaign_director_cli.py']), []);
+  const a9 = (lines) => ({ user: { login: 'clawworks-release-manager[bot]' }, body: `ROLE: Release Manager (A9)   ITEM: #9   RESULT: done\nMerged by merge.yml after verifying all gates (REQ-GATE-1).\nManual checks these hosts cannot run yet:\n${lines.map((l) => `- ${l}`).join('\n')}` });
+  const spec = { user: { login: 'clawworks-spec-writer[bot]' }, body: 'QA (Delmar only, overlay `manual_checks`): dry run on the Kali VM' };
+  const prs = [26, 49, 92, 101, 110].map((number) => ({ number, merged: true, body: `Closes #${number + 1000}\nPart of #2`, notes: [spec] }));
+  assert.deepEqual(G.owedChecksFor(2, prs, [1026, 1050]), []);   // #2 is held for nothing
+  // A PR touching workers/ owes the workers/ check, to the issue it closes, its slices' parent, or one it names.
+  const w = owedBy(['workers/x.py']);
+  assert.deepEqual(w, [checks[0].message]);
+  const withNote = [...prs, { number: 120, merged: true, body: 'Closes #1050', notes: [a9(w)] }];
+  assert.deepEqual(G.owedChecksFor(2, withNote, [1026, 1050]), [{ check: w[0], pr: 120 }]);
+  assert.deepEqual(G.owedChecksFor(2, withNote, [1026]), []);   // #1050 isn't one of #2's slices
+  assert.deepEqual(G.owedChecksFor(2, [{ number: 7, merged: true, body: 'Follow-up to #2.', notes: [a9(w)] }]), [{ check: w[0], pr: 7 }]);
+  assert.deepEqual(G.owedChecksFor(2, [{ number: 7, merged: true, body: 'See #21 and x#2 and /pull/#2', notes: [a9(w)] }]), []);
+  // An unmerged PR owes nothing, and only A9 (or merge.yml's Actions bot) can owe one: anyone can write the words.
+  assert.deepEqual(G.owedChecksFor(2, [{ number: 7, merged: false, body: 'Closes #2', notes: [a9(w)] }]), []);
+  assert.deepEqual(G.owedChecksFor(2, [{ number: 7, merged: true, body: 'Closes #2', notes: [{ ...a9(w), user: { login: 'someone' } }] }]), []);
+  // An issue fixed across several PRs is held only for the checks the ones that touched an overlay path owe.
+  const both = [{ number: 8, merged: true, body: 'Closes #2', notes: [a9(w)] }, { number: 9, merged: true, body: 'Closes #2', notes: [a9([checks[1].message, w[0]])] }];
+  assert.deepEqual(G.owedChecksFor(2, both), [{ check: w[0], pr: 8 }, { check: checks[1].message, pr: 9 }, { check: w[0], pr: 9 }]);
+  assert.deepEqual(G.owedNoteChecks('no note here'), []);
+  // #1122 rev-1: merge.yml's note post failed (403/502 past its retries, only a warning), so the PR that changed
+  // tools/scan.py has no note. Its files still owe the tools/ check: owed, never a silent owed=no.
+  const lost = [{ number: 130, merged: true, body: 'Closes #2', files: ['tools/scan.py'], notes: [] }];
+  assert.deepEqual(G.owedChecksFor(2, lost, [], checks), [{ check: checks[1].message, pr: 130 }]);
+  // The campaign-manager PRs' files owe nothing, with the checks given too; and a note and the files agreeing count once.
+  assert.deepEqual(G.owedChecksFor(2, prs.map((p) => ({ ...p, files: ['campaign-manager/engine.py', 'scripts/run_campaign.py'] })), [1026, 1050], checks), []);
+  assert.deepEqual(G.owedChecksFor(2, [{ number: 131, merged: true, body: 'Closes #2', files: ['workers/x.py'], notes: [a9(w)] }], [], checks), [{ check: w[0], pr: 131 }]);
+  // Files are matched only on a PR that closes or names the issue.
+  assert.deepEqual(G.owedChecksFor(2, [{ number: 132, merged: true, body: 'Closes #3', files: ['tools/scan.py'], notes: [] }], [], checks), []);
+});
+
+test('#1122 rev-1: gate.js owed-checks reads each merged PR\'s files and the overlay\'s checks, not only A9\'s note', () => {
+  const src = require('fs').readFileSync(require('path').join(__dirname, 'gate.js'), 'utf8');
+  const body = src.slice(src.indexOf("commands['owed-checks']"), src.indexOf("commands['throttle-check']"));
+  assert.match(body, /\/pulls\/\$\{p\.number\}\/files/);
+  assert.match(body, /owedChecksFor\([^)]*parseManualChecks\(projectMd\(\)\)/);
+});
+
 test('applyRepro: a check that passes on the PR downgrades an Important finding; one that fails confirms it (template#12)', () => {
   const kept = [{ id: 'logic-1', severity: 'Important' }, { id: 'logic-2', severity: 'Important' }, { id: 'state-1', severity: 'Important' }, { id: 'rules-1', severity: 'Nit' }, { id: 'contract-1', severity: 'Important' }];
   const out = G.applyRepro(kept, [
@@ -1706,6 +1751,21 @@ test('gate.js ladder-evidence reads the downloaded artifacts with no token (Secu
   assert.match(out, /no slice\.patch/);
 });
 
+test('#718 gitAuthEnv: the token reaches git through its environment, which git reads, never through argv', () => {
+  const { execFileSync } = require('child_process');
+  const env = G.gitAuthEnv('ghs_canary', { ...process.env, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'a.b', GIT_CONFIG_VALUE_0: 'c' });
+  assert.equal(env.GIT_CONFIG_COUNT, '2', 'appended after a pair already set');
+  assert.equal(execFileSync('git', ['config', '--get', 'a.b'], { env, encoding: 'utf8' }).trim(), 'c');
+  assert.equal(execFileSync('git', ['config', '--get', 'http.https://github.com/.extraheader'], { env, encoding: 'utf8' }).trim(),
+    `AUTHORIZATION: basic ${Buffer.from('x-access-token:ghs_canary').toString('base64')}`);
+  assert.equal(G.gitAuthEnv('t', {}).GIT_CONFIG_KEY_0, 'http.https://github.com/.extraheader');
+  // gate.js's gitNet uses it, and builds no `-c …extraheader=` option (the template's argv-token test scans every file).
+  const src = require('fs').readFileSync(require('path').join(__dirname, 'gate.js'), 'utf8');
+  const net = src.slice(src.indexOf('function gitNet('), src.indexOf('function gitOk('));
+  assert.match(net, /G\.gitAuthEnv\(TOKEN\)/);
+  assert.doesNotMatch(net, /extraheader/);
+});
+
 test('a retry log never prints the error text, which can carry the job token (A7 sec-1 on home-automation#54)', async () => {
   // A failed gitNet call's message starts with its command line, auth header included. The runner masks the whole
   // secret, not a slice of it, and the old log printed the first 120 characters.
@@ -1730,4 +1790,70 @@ test('a retry log never prints the error text, which can carry the job token (A7
   assert.match(gate, /catch \(e\) \{ throw G\.scrubAuth\(e\); \}/, 'gitNet scrubs what it rethrows');
   const lib = require('fs').readFileSync(require('path').join(__dirname, 'lib.js'), 'utf8');
   assert.doesNotMatch(lib, /log\([^\n]*(message|text)[^\n]*\.slice\(/, 'no log line prints a slice of an error');
+});
+
+test('sweepNeeded: a scheduled sweep runs the model only when something changed (frugality, spec §1.1)', () => {
+  const at = (h) => new Date(`2026-12-01T${String(h).padStart(2, '0')}:20:00Z`);   // winter: Dublin = UTC
+  const prevStart = '2026-12-01T09:20:00Z';
+  const quiet = { now: at(10), prevStart, prevConclusion: 'success', items: [], runs: [], self: 900 };
+  assert.equal(G.sweepNeeded(quiet).run, false, 'nothing changed: no model run');
+  assert.match(G.sweepNeeded(quiet).why, /nothing changed since the last sweep/);
+  // a change by anyone, the orchestrator's own included (it leaves its effects to the next sweep)
+  assert.equal(G.sweepNeeded({ ...quiet, items: [{ number: 5, updated_at: '2026-12-01T09:40:00Z', labels: [] }] }).run, true);
+  assert.equal(G.sweepNeeded({ ...quiet, items: [{ number: 5, updated_at: 'garbage', labels: [] }] }).run, true, 'an unreadable date counts as a change');
+  // the watcher's own clockwork doesn't count
+  for (const l of ['digest', 'team-aging', 'team-waste']) assert.equal(G.sweepNeeded({ ...quiet, items: [{ number: 6, updated_at: '2026-12-01T09:40:00Z', labels: [{ name: l }] }] }).run, false, l);
+  // a run that started or finished: a check result is a change (how the sweep sees a green PR)
+  assert.equal(G.sweepNeeded({ ...quiet, runs: [{ id: 1, name: 'ci', path: '.github/workflows/ci.yml', event: 'pull_request', created_at: '2026-12-01T09:00:00Z', updated_at: '2026-12-01T09:50:00Z' }] }).run, true, 'finished after the last sweep');
+  // this run, this workflow, and the scheduled loops whether GitHub or the watcher started them, don't count
+  for (const r of [{ id: 900, path: '.github/workflows/ci.yml', event: 'pull_request' }, { id: 2, path: '.github/workflows/orchestrator.yml', event: 'issues' }, { id: 3, path: '.github/workflows/merge.yml', event: 'schedule' },
+    { id: 4, path: '.github/workflows/main-guard.yml', event: 'workflow_dispatch' }, { id: 5, path: '.github/workflows/merge.yml', event: 'workflow_dispatch' }, { id: 6, path: '.github/workflows/retro.yml', event: 'schedule' }])
+    assert.equal(G.sweepNeeded({ ...quiet, runs: [{ ...r, created_at: '2026-12-01T09:50:00Z', updated_at: '2026-12-01T09:51:00Z' }] }).run, false, `${r.path} (${r.event}) doesn't count`);
+  assert.equal(G.sweepNeeded({ ...quiet, items: [{ number: 7, updated_at: '2026-12-01T09:10:00Z', labels: [] }] }).run, false, 'before the last sweep');
+  // always runs: the digest, the 6-hourly sweep, and whenever it can't tell
+  assert.equal(G.sweepNeeded({ ...quiet, digest: true }).run, true);
+  for (const h of [0, 6, 12, 18]) assert.equal(G.sweepNeeded({ ...quiet, now: at(h) }).run, true, `${h}:00 Dublin`);
+  assert.equal(G.sweepNeeded({ ...quiet, now: new Date('2026-07-01T05:20:00Z') }).run, true, '06:20 Dublin in summer (UTC+1)');
+  assert.equal(G.sweepNeeded({ ...quiet, prevStart: null }).run, true);
+  assert.equal(G.sweepNeeded({ ...quiet, items: null }).run, true, 'unread items');
+  assert.equal(G.sweepNeeded({ ...quiet, runs: null }).run, true, 'unread runs');
+  assert.equal(G.sweepNeeded({ ...quiet, prevStart: 'garbage' }).run, true);
+});
+
+test('sweepNeeded: a project\'s own scheduled workflow is a change; only the named loops are clockwork (#785 rev-4)', () => {
+  const base = { now: new Date('2026-12-01T10:20:00Z'), prevStart: '2026-12-01T09:20:00Z', prevConclusion: 'success', items: [], self: 1 };
+  const r = (path, event) => ({ id: 9, name: path, path, event, created_at: '2026-12-01T09:50:00Z', updated_at: '2026-12-01T09:55:00Z' });
+  assert.equal(G.sweepNeeded({ ...base, runs: [r('.github/workflows/e2e.yml', 'schedule')] }).run, true, 'a nightly e2e that failed is news');
+  assert.equal(G.sweepNeeded({ ...base, runs: [r('.github/workflows/main-guard.yml', 'push')] }).run, true, 'a push to main, even through main-guard');
+  assert.equal(G.sweepNeeded({ ...base, runs: [r('.github/workflows/main-guard.yml', 'workflow_dispatch')] }).run, false, 'the watcher covering a missed schedule');
+  assert.equal(G.sweepNeeded({ ...base, runs: [r('.github/workflows/review.yml', 'workflow_dispatch')] }).run, true, 'a dispatched review is real work');
+  assert.ok(G.SWEEP_LOOPS.test('.github/workflows/merge.yml') && !G.SWEEP_LOOPS.test('.github/workflows/premerge.yml'));
+});
+
+test('sweepNeeded: a sweep after one that didn\'t finish runs the model, whatever changed (#781 review)', () => {
+  const quiet = { now: new Date('2026-12-01T10:20:00Z'), prevStart: '2026-12-01T09:20:00Z', items: [], runs: [], self: 1 };
+  assert.equal(G.sweepNeeded({ ...quiet, prevConclusion: 'success' }).run, false, 'the last one did its work: idle');
+  for (const c of ['failure', 'timed_out', 'cancelled', null]) {
+    const r = G.sweepNeeded({ ...quiet, prevConclusion: c });
+    assert.equal(r.run, true, String(c));
+    assert.match(r.why, /the last sweep didn't finish/);
+  }
+});
+
+test('orchestrator.yml: a sweep asks sweep-check before the model runs, forced dispatches and a failed check run it', () => {
+  const y = fs.readFileSync(path.join(__dirname, '../../.github/workflows/orchestrator.yml'), 'utf8');
+  assert.doesNotMatch(y, /console\.log\("run=true"\)/, 'no longer hard-coded');
+  assert.match(y, /if SC=\$\(node scripts\/gates\/gate\.js sweep-check --digest [^\n]*\); then/, 'the check\'s own status is read');
+  assert.match(y, /else\n[^\n]*echo "run=true" >> "\$GITHUB_OUTPUT"/, 'a failed check runs the model: it never skips blind');
+  assert.match(y, /- id: claude\n\s+if: steps\.w\.outputs\.run == 'true'/);
+  assert.match(y, /force: \{ description: [^}]*type: boolean, default: false \}/, 'the force input exists');
+  assert.match(y, /FORCE: "\$\{\{ inputs\.force \}\}"/);
+  const g = fs.readFileSync(path.join(__dirname, 'gate.js'), 'utf8');
+  const body = g.slice(g.indexOf("commands['sweep-check']"), g.indexOf("commands['carry-over']"));
+  assert.ok(body.indexOf("process.env.FORCE === 'true'") > 0 && body.indexOf("process.env.FORCE === 'true'") < body.indexOf('G.sweepNeeded('), 'force decides before the idle check');
+  assert.match(body, /\.find\(\(j\) => j\.name === 'sweep'\)/, 'the previous run is judged by its sweep job, not qa-sweep');
+  // #785 rev-3: carry-over keeps its own comment, directly above it, and sweep-check's comment isn't run into it.
+  const co = g.indexOf("commands['carry-over']");
+  assert.match(g.slice(co - 200, co), /Prints carried=true\|false[^\n]*\n$/);
+  assert.match(body, /\n\/\/ A branch update from main \(the release manager's "update branch"\)[^]*Prints carried=true\|false[^\n]*\n$/, 'carry-over\'s whole comment sits between sweep-check and carry-over');
 });

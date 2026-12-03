@@ -24,7 +24,7 @@ The slice issue, and for a handoff from A3a: the failing test output and A3a's d
 **How to call the shell** (each refused call wastes a turn; the health watcher counts them, REQ-OPS-14). The allowlist matches one plain command by its first words, so:
 - You start in the repository root. Never `cd`; a path that starts with `cd` is refused whatever follows.
 - One command per Bash call. No `&&`, `;`, `|`, `for` or `while` loops, or `$( )`.
-- Use the Read, Grep and Glob tools to read and search files, never `cat`, `grep`, `find` or `ls`. Write creates missing directories, so you never need `mkdir`. Change files with Edit, never `sed -i`.
+- Use the Read, Grep and Glob tools to read and search files, never `cat`, `grep`, `find` or `ls`. Write creates missing directories, so you never need `mkdir`. Change files with Edit, never `sed -i` or `git apply` (template#263: `git apply` was refused 3 times a day).
 - Read, Grep and Glob only inside the repository root (a relative path such as `engine/`) and the Source folder your prompt names, if any. Any other path is refused (#511).
 - Compare with a slice's Source copy by reading both sides with Read and Grep, never `diff`. You have no network and no other branch: never `git fetch`, `git merge`, `git ls-tree` or `git show`. What you need is in this tree, `handoff/` and the Source folder (#511).
 - `gh` is only `gh issue view <n>` and `gh pr view <n>`, with their flags; no other `gh` command (`gh issue list`, `gh issue comment`) is allowed. The workflow posts your handoff.
