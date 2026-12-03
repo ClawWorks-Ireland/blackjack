@@ -4,7 +4,7 @@
 // Single-deck table so the cut card comes quickly. Stands on everything.
 // Usage: node qa/b99_report_click_check.js <url>
 const { chromium } = require('./lib/browser');
-const { runGraceCheck, GRACE_MS } = require('./lib/grace');
+const { runGraceCheck, classify, GRACE_MS } = require('./lib/grace');
 const { ac2Gate } = require('./lib/b99-runs');
 
 const URL_ = process.argv[2];
@@ -76,17 +76,20 @@ const pressTiming = (p) => p.evaluate(() => {
  */
 async function graceCheck(name, b, attemptFn) {
   const late = [];
+  const lateHandled = [];
   for (let attempts = 1; attempts <= 3; attempts++) {
     const r = await attemptFn((vp) => freshPage(b, vp));
-    if (r.noPress) { put(name, r.pass, { ...r.detail, pressAt: null, attempts }); return r.p; }
-    const { pressAt } = await pressTiming(r.p);
-    if (pressAt !== null && pressAt >= 0 && pressAt < GRACE_MS) {
-      put(name, r.pass, { ...r.detail, pressAt, attempts });
+    if (r.noPress) { put(name, r.pass, { ...r.detail, pressAt: null, handledMs: null, attempts }); return r.p; }
+    const { pressAt, handledMs } = await pressTiming(r.p);
+    // In-window only if both clocks are under the grace window (classify: the page decides on handler time).
+    if (pressAt !== null && pressAt >= 0 && classify({ open: true, pressMs: pressAt, handledMs, dealt: 1 }) !== 'late') {
+      put(name, r.pass, { ...r.detail, pressAt, handledMs, attempts });
       return r.p;
     }
     late.push(pressAt);
+    lateHandled.push(handledMs);
     if (attempts === 3) {
-      put(name, false, { ...r.detail, precondition: 'press outside grace window', pressAt, pressAts: late, attempts });
+      put(name, false, { ...r.detail, precondition: 'press outside grace window', pressAt, handledMs, pressAts: late, handledMsAll: lateHandled, attempts });
       return r.p;
     }
     await r.p.close();
@@ -226,24 +229,35 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     }
     // AC3: Rebet clicked in the grace window.
     {
-      const p = await graceCheck('AC3 rebet click in grace window deals one round at the last bet', b, async (mk) => {
-        const p = await mk();
+      let p = null;
+      const res = await runGraceCheck(async () => {
+        if (p) { await p.close().catch(() => {}); p = null; }
+        p = await freshPage(b);
         // Everything is read while the hand is over and the report is not open yet;
         // once it opens, the press is the very next CDP call.
         const got = await reachReport(p, async (pg) => ({
           before: await rounds(pg), rebetOk: await enabled(pg, '#rebet-1'), at: await center(pg, '#rebet-1').catch(() => null),
         }));
-        if (!got) throw new Error('no shoe report appeared (AC3)');
+        if (!got) return { ok: false, detail: { reason: 'no shoe report appeared (AC3)' } };
         const { before, rebetOk, at } = got.read;
         if (at) await p.mouse.click(at.x, at.y);
         await p.waitForTimeout(100);
         const closed = !(await reportOpen(p));
+        const rec = await pressTiming(p);
         await playOut(p);
         const dealt = (await rounds(p)) - before;
         const bet = await p.$eval('#bet', (e) => e.value);
-        return { p, pass: !!at && rebetOk && closed && dealt === 1 && bet === '10', detail: { rebetOk, closed, dealt, bet } };
+        return {
+          open: rec.pressMs !== null, pressMs: rec.pressMs, handledMs: rec.handledMs, dealt,
+          extraOk: !!at && rebetOk && closed && bet === '10',
+          detail: { rebetOk, closed, dealt, bet, hit: rec.hit, point: rec.point },
+        };
       });
-      await p.close();
+      put('AC3 rebet click in grace window deals one round at the last bet', res.pass, {
+        ...res.detail, outcome: res.outcome, reason: res.reason, pressMs: res.pressMs, handledMs: res.handledMs,
+        attempts: res.attempts, history: res.history,
+      });
+      if (p) await p.close().catch(() => {});
     }
     // AC4: after the grace window a click on Deal only closes the report.
     {
