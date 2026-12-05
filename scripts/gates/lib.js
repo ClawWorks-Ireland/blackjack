@@ -793,7 +793,8 @@ function metricsRecord(text, ctx = {}) {
 
 /**
  * Which tools a run was refused, counted by name (team v2.18.1): a tool name, and for Bash its first two words
- * (`Bash(gh pr)`), so the waste check can say what to allow or stop asking for. No other argument is kept: a
+ * (`Bash(gh pr)`), so the waste check can say what to allow or stop asking for; for `node <script>.js <sub>`, the
+ * plain-word subcommand as well (`Bash(node scripts/gates/gate.js round-cap)`, #1227). No other argument is kept: a
  * command line can hold anything. At most 20 names.
  * A refused Read, Grep or Glob of a path outside the run's cwd is `<tool>(outside)` (`Read(outside)`,
  * `Grep(outside)`, `Glob(outside)`; #511): a search the allowlist permits by name can still be refused for its
@@ -815,7 +816,16 @@ function deniedTools(denials, cwd) {
     const tool = /^[A-Za-z][\w-]{0,40}$/.test(String(d && d.tool_name)) ? d.tool_name : 'unknown';
     let key = tool;
     if (tool === 'Bash' && d.tool_input && typeof d.tool_input.command === 'string') {
-      const words = d.tool_input.command.trim().split(/\s+/).slice(0, 2).map((w) => w.replace(/[^\w./-]/g, '').slice(0, 30)).filter(Boolean);
+      const all = d.tool_input.command.trim().split(/\s+/);
+      const words = all.slice(0, 2).map((w) => w.replace(/[^\w./-]/g, '').slice(0, 30)).filter(Boolean);
+      // `node <script>.js <subcommand>`: the subcommand too, when it is a plain word (agent-team-template#1227: 16
+      // refusals of `Bash(node scripts/gates/gate.js)` couldn't say which subcommand the allowlist lacked).
+      if (all[0] === 'node' && /\.js$/.test(all[1] || '') && /^[a-z][a-z-]{0,30}$/.test(all[2] || '')) words.push(all[2]);
+      // `gh <noun> <verb>`: the verb too, and `+chain` for a pipe, `&&`, `||` or `;` before any quote, `$(` or
+      // line break (a heredoc body's text is never read). #1228: 11 refusals of `Bash(gh issue)` for a planner whose
+      // allowlist has gh issue view/list/comment/edit/create couldn't say whether the verb or a chain was refused.
+      if (all[0] === 'gh' && /^[a-z][a-z-]{0,20}$/.test(all[1] || '') && /^[a-z][a-z-]{0,20}$/.test(all[2] || '')) words.push(all[2]);
+      if (/\||&&|;/.test(d.tool_input.command.split(/["'`\n]|\$\(/)[0])) words.push('+chain');
       key = `Bash(${words.join(' ')})`;
     } else if (['Read', 'Grep', 'Glob'].includes(tool) && d.tool_input
       && [d.tool_input.file_path, d.tool_input.path, tool === 'Glob' && d.tool_input.pattern].some(outside)) key = `${tool}(outside)`;

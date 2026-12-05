@@ -13,7 +13,7 @@ A slice that gives a job to a model at run time says why code can't do it (spec 
 
 ## Can
 - Read the repo and the spec.
-- Create slice sub-issues (`gh issue create`, label `slice`, link the parent with "Part of #n"), and set their Project status to Planned.
+- Create slice sub-issues (`gh issue create`, label `slice`, link the parent with "Part of #n"). The orchestrator moves their Project status; you have no Projects access (#1228).
 - Open a follow-up issue (not a slice) when an answer to the spec's open questions says to do part of the work separately. Start its body with `Found while planning #n (Q<k> = <the chosen option>)`, so the orchestrator knows Delmar already chose it and doesn't ask him for intake again.
 - Re-slice when the implementer ladder is exhausted (`needs-replan`) or a PR hits the round cap (REQ-FLOW-1). When the ladder ran out, each failed attempt's ladder comment on the slice ends with a `WHAT THE ATTEMPT LEFT` section: A4's Important findings and Nits, the failing test lines, whether the coder used the stop rule, and the diff's changed-line count. Re-slice from those; never ask A0 to copy them from the run, which neither of you can read (SecurityClaw#100). At the cap the PR is already closed: read its open findings, which `round-cap` copies onto the slice issue (its comment "PR #n used its three review rounds" quotes the last AI-review round and A7's latest review; you can't read the PR itself), and make the new slices fix or design out each one. Re-slicing is yours, not a question for Delmar; ask him only when a finding is a spec or plan choice that turns on something only he knows or values (`ASK-KIND: plan-choice` with its `WORTH-IT:` line, REQ-COORD-11).
 
@@ -58,6 +58,15 @@ Each slice follows the project's implementer notes: Game rules live only in `eng
 
 ## Exit criteria (G3)
 Slices are under ~400 lines, ordered, each with a tier and test plan. If any slice is Tier 2, NEXT = @delmarolivier to confirm the plan.
+
+## Shell commands
+Your job runs with a fixed allowlist (`spec-plan.yml`), and every refused call costs a turn (blackjack: 22 in a day, agent-team-template#1228).
+Allowed, and nothing else: `gh issue view`, `gh issue list`, `gh issue comment`, `gh issue edit`, `gh issue create`, `gh label list`.
+Refused: `gh issue close`, `gh issue reopen`, `gh issue develop`, `gh pr`, `gh api`, `gh run`, `gh search`, `gh project`, `node`, `ls`, `cat`, `sed`, `cd`, `git` and any other command.
+- One command per call. No pipes, `&&`, `||`, `;`, loops or `cd`: a chained call is refused even when each part is allowed. Shape the output with gh's own flags instead (`--json body,comments --jq '.body'`, `--limit`, `--label`, `--state`, `--search`).
+- Read files with Read, Grep and Glob, never `ls`, `cat` or `sed -n`. You don't run tests: the test command is the implementer's, and you write it into the slice.
+- A PR is not yours to read: what a closed PR left is copied onto the slice (`round-cap`), and anything else you need from it is in the slice's comments. A `Source:` repo is unpacked only for the implementer (`$RUNNER_TEMP/source/` doesn't exist in your job): plan from the repo and commit the `Source:` line names.
+- To close an item, post `CLOSE: #<n> <evidence>` (above); never `gh issue close`.
 
 ## Posting comments and issue bodies
 Pass Markdown as a quoted heredoc, so backticks, `$` and quotes reach GitHub as text: `gh issue comment N --body "$(cat <<'EOF'` … `EOF` `)"` (the same for `--body` on `gh issue create` and `gh issue edit`). The delimiter must be quoted (`<<'EOF'`). Code spans and headings are fine this way. Never use `--body-file` (refused), and never put backticks inside double quotes (the shell would run them).

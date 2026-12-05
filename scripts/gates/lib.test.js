@@ -874,9 +874,70 @@ test('metrics record which tools were refused, by name only (team v2.18.1)', () 
   ] }]);
   const r = G.metricsRecord(exec, { role: 'orchestrator' });
   assert.equal(r.denials, 4);
-  assert.deepEqual(r.denied, { 'Bash(gh pr)': 2, 'Bash(cat /.ssh/id_rsa)': 1, Edit: 1 });
+  assert.deepEqual(r.denied, { 'Bash(gh pr view)': 1, 'Bash(gh pr list)': 1, 'Bash(cat /.ssh/id_rsa +chain)': 1, Edit: 1 });
   assert.deepEqual(G.metricsRecord('', {}).denied, {});
   assert.ok(!JSON.stringify(G.deniedTools([{ tool_name: 'Bash', tool_input: { command: 'gh api -H "Authorization: token SECRET" x' } }])).includes('SECRET'));
+});
+
+test('a refused gate.js call is counted with its subcommand, never its arguments (#1227)', () => {
+  const d = (command) => ({ tool_name: 'Bash', tool_input: { command } });
+  // the incident's key, `Bash(node scripts/gates/gate.js)`, said nothing about which subcommand was refused
+  assert.deepEqual(G.deniedTools([d('node scripts/gates/gate.js round-cap --pr 12'), d('node scripts/gates/gate.js round-cap'),
+    d('node scripts/gates/gate.js level 2>&1')]), { 'Bash(node scripts/gates/gate.js round-cap)': 2, 'Bash(node scripts/gates/gate.js level)': 1 });
+  // no plain-word subcommand: the first two words, as before; and only for node running a .js file
+  assert.deepEqual(G.deniedTools([d('node scripts/gates/gate.js --help'), d('node scripts/gates/gate.js'), d('gh pr view 12'), d('node -e x')]),
+    { 'Bash(node scripts/gates/gate.js)': 2, 'Bash(gh pr view)': 1, 'Bash(node -e)': 1 });
+  assert.ok(!JSON.stringify(G.deniedTools([d('node x.js SECRET-token')])).includes('SECRET'));
+});
+
+test('a refused gh call is counted with its verb, and a chained command is marked, never its arguments (#1228)', () => {
+  const d = (command) => ({ tool_name: 'Bash', tool_input: { command } });
+  // the incident's key, `Bash(gh issue)` ×11, couldn't say if the verb or a chain was refused: the planner may run view/list/…
+  assert.deepEqual(G.deniedTools([d('gh issue close 12'), d('gh issue view 12 --json body | jq .body'),
+    d('gh issue view 12 && gh issue view 13'), d('gh issue list --label slice; echo done'), d('gh issue view 12 --comments 2>&1')]),
+  { 'Bash(gh issue close)': 1, 'Bash(gh issue view +chain)': 2, 'Bash(gh issue list +chain)': 1, 'Bash(gh issue view)': 1 });
+  // a | or ; inside a quoted body or heredoc is not a chain; a verb that isn't a plain word is not kept
+  const body = "gh issue comment 5 --body \"$(cat <<'EOF'\na | b; c && d\nEOF\n)\"";
+  assert.deepEqual(G.deniedTools([d(body), d('gh issue create --title "a; b"'), d('gh api repos/x/y'), d('gh issue 12')]),
+    { 'Bash(gh issue comment)': 1, 'Bash(gh issue create)': 1, 'Bash(gh api)': 1, 'Bash(gh issue)': 1 });
+  assert.ok(!JSON.stringify(G.deniedTools([d('gh issue view SECRET | x')])).includes('SECRET'));
+});
+
+test('planner: its definition lists exactly the shell commands spec-plan.yml allows (#1228)', () => {
+  const y = fs.readFileSync(path.join(__dirname, '../../.github/workflows/spec-plan.yml'), 'utf8');
+  const md = fs.readFileSync(path.join(__dirname, '../../.claude/agents/planner.md'), 'utf8');
+  const allowed = new Set([...y.match(/--allowedTools "([^"]*)"/)[1].matchAll(/Bash\(([^:)]+):\*\)/g)].map((m) => m[1]));
+  assert.ok(allowed.has('gh issue view') && allowed.size >= 5, 'the scan finds the planner\'s allowed commands');
+  const sec = md.match(/## Shell commands\n([\s\S]*?)\n## /);
+  assert.ok(sec, 'planner.md has a Shell commands section');
+  const line = sec[1].match(/^Allowed, and nothing else: (.*)$/m);
+  assert.ok(line, 'the section has its "Allowed, and nothing else:" line');
+  const listed = new Set([...line[1].matchAll(/`([^`]+)`/g)].map((m) => m[1]));
+  assert.deepEqual([...listed].sort(), [...allowed].sort(), 'planner.md\'s allowed list matches spec-plan.yml\'s --allowedTools');
+  // every `gh <noun> <verb>` the definition names elsewhere is one it may run, or one it is told it can't
+  const never = sec[1].match(/^Refused: (.*)$/m);
+  assert.ok(never, 'the section names what is refused');
+  for (const m of md.matchAll(/`(gh [a-z]+ [a-z]+)\b/g)) {
+    assert.ok(allowed.has(m[1]) || never[1].includes(m[1].split(' ').slice(0, 2).join(' ')) || never[1].includes(m[1]),
+      `planner.md names ${m[1]}, which spec-plan.yml refuses: allow it or list it as refused`);
+  }
+});
+
+test('orchestrator: every gate.js command its definition names is on its allowlist, or named as the workflows\' (#1227)', () => {
+  const y = fs.readFileSync(path.join(__dirname, '../../.github/workflows/orchestrator.yml'), 'utf8');
+  const md = fs.readFileSync(path.join(__dirname, '../../.claude/agents/orchestrator.md'), 'utf8');
+  const allow = y.match(/--allowedTools "([^"]*)"/)[1];
+  const allowed = new Set([...allow.matchAll(/Bash\(node scripts\/gates\/gate\.js ([a-z-]+)/g)].map((m) => m[1]));
+  const g = fs.readFileSync(path.join(__dirname, 'gate.js'), 'utf8');
+  assert.ok(allowed.size >= 4, 'the scan finds the allowed gate.js commands');
+  for (const s of allowed) assert.match(g, new RegExp(`^ \\*\\s+gate\\.js ${s}\\b`, 'm'), `allowed ${s} is a gate.js command (its usage line)`);
+  const workflows = md.match(/The other `gate\.js` commands named above \(([^)]*)\) run in the workflows, never by you/);
+  assert.ok(workflows, 'the definition names the gate.js commands that are not the orchestrator\'s');
+  const theirs = new Set([...workflows[1].matchAll(/`([a-z-]+)`/g)].map((m) => m[1]));
+  const named = new Set([...md.matchAll(/gate\.js ([a-z][a-z-]+)/g)].map((m) => m[1]));
+  assert.ok(named.has('round-cap') && named.has('owed-checks'), 'the scan finds the commands the definition names');
+  for (const s of named) assert.ok(allowed.has(s) || theirs.has(s), `the definition names gate.js ${s}, which the allowlist refuses: allow it or name it as the workflows'`);
+  for (const s of theirs) assert.ok(!allowed.has(s), `${s} is named as the workflows' but is allowed`);
 });
 
 test('a refused Read, Grep or Glob outside the run\'s cwd is counted as <tool>(outside), never by its path (#511)', () => {
