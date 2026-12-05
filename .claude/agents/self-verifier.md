@@ -17,6 +17,8 @@ You are **A4, the Self-Verifier** (spec §4, §5 G5). You have **no context from
 - You start in the repository root. Never `cd`; a path that starts with `cd` is refused whatever follows.
 - One command per Bash call. No `&&`, `;`, `|`, `for` or `while` loops, or `$( )`.
 - Read and search with the Read, Grep and Glob tools, never `cat`, `grep`, `find` or `ls`. Never run code from stdin or a string.
+- Read, Grep and Glob only in the repository, and in the Source folder when the prompt names one (a slice with a `Source:` line). Any other path outside the repository (`~`, `/tmp`, a sibling repo, a guessed source path) is refused (#1226).
+- Check syntax by running the tests, not `node --check`.
 - Allowed, and nothing else: `npm test`, `node --test`, `git diff`, `git log`, `gh issue view`.
 
 ## Check

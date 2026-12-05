@@ -362,6 +362,18 @@ jobs:
           : no install_command in the overlay
           git diff "origin/$BASE" HEAD > slice.diff
           echo "schema=$(node -p 'JSON.stringify(require("./.agents/schemas/verify.json")).replace(/\x27/g, "\\u0027")')" >> "$GITHUB_OUTPUT"   # no single quote can reach the '...' argument (blackjack#46)
+      # #1226: a Source slice asks A4 to check a port against the source's lines, and without this copy every look
+      # at it was refused (Grep(outside) x19, Read(outside) x5 in a day on blackjack). Same place as the coder's,
+      # outside the checkout where the test command runs (blackjack#248), and A4 can't edit anything.
+      - uses: actions/download-artifact@v4
+        if: needs.gate.outputs.source_repo != ''
+        with: { name: source, path: "${{ runner.temp }}/source-dl" }
+      - name: The slice's Source repo, read-only (REQ-COORD-10)
+        if: needs.gate.outputs.source_repo != ''
+        env: { SRC_REPO: "${{ needs.gate.outputs.source_repo }}" }
+        run: |
+          D="$RUNNER_TEMP/source/$SRC_REPO"; rm -rf "$D" && mkdir -p "$D" && tar -xzf "$RUNNER_TEMP/source-dl/source.tgz" -C "$D" --strip-components=1 --no-same-owner
+          echo "Source: $SRC_REPO at $D (outside the checkout)"
       - name: Freeze the job guard before the model starts (a model edit cannot change it)
         run: |
           mkdir -p "$RUNNER_TEMP/frozen" && git archive "origin/$BASE" scripts/gates | tar -x -C "$RUNNER_TEMP/frozen"   # team metrics (REQ-OPS-14)
@@ -381,8 +393,9 @@ jobs:
           prompt: |
             Self-verify slice #${{ env.ISSUE }} before its PR opens. The implementer's diff is ./slice.diff and is applied to this checkout.
             Read the slice with `gh issue view ${{ env.ISSUE }}`. You have no context from the implementer (REQ-ROLE-2).
+            ${{ needs.gate.outputs.source_repo != '' && format('The slice names Source: {0}@{1}. That commit is in {2}/source/{0}/, outside this checkout: read it there to check the port, and read nothing else outside the checkout.', needs.gate.outputs.source_repo, needs.gate.outputs.source_sha, runner.temp) || 'Read, Grep and Glob only inside this checkout: a path outside it is refused.' }}
           claude_args: >-
-            --append-system-prompt-file .claude/agents/self-verifier.md --model sonnet ${{ (inputs.attempt == '2' || inputs.pr != '' || inputs.handoff_run != '') && '--effort high --advisor opus' || '' }} --max-turns 40
+            --append-system-prompt-file .claude/agents/self-verifier.md --model sonnet ${{ (inputs.attempt == '2' || inputs.pr != '' || inputs.handoff_run != '') && '--effort high --advisor opus' || '' }} --max-turns 40 ${{ needs.gate.outputs.source_repo != '' && format('--add-dir {0}/source', runner.temp) || '' }}
             --allowedTools "Read,Grep,Glob,Bash(npm test:*),Bash(node --test:*),Bash(git diff:*),Bash(git log:*),Bash(gh issue view:*)"
             --disallowedTools "Read(~/actions-runner*/.credentials*),Read(~/actions-runner*/.runner),Read(~/actions-runner*/.env),Read(~/.claude/**),Read(//proc/**),Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch,Task,Bash(git push:*),Bash(git commit:*),SendMessage,ListAgents"
             --json-schema '${{ steps.s.outputs.schema }}'
