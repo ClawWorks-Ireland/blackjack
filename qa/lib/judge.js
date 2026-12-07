@@ -52,7 +52,21 @@ function judgeReport({ code, text }) {
   }
   let detail = entries.length ? `${passed}/${entries.length} checks` : `exit ${code}`;
   if (suffixes.length) detail += ', ' + suffixes.join(', ');
-  return { ok: code === 0 && !failed.length, detail, failed };
+  const out = { ok: code === 0 && !failed.length, detail, failed };
+  const evidence = pickEvidence(json.evidence);
+  if (evidence !== undefined) out.evidence = evidence;
+  return out;
+}
+
+// A check's top-level `evidence` object goes into summary.json, which qa.yml posts in
+// the QA comment. That is how values an issue's acceptance criteria name (for example
+// #189 AC6's seeded run) reach the record without anyone opening the artifact
+// (A10 weekly 2026-12-07: #235 waited on the console for them). Never judged.
+const EVIDENCE_MAX = 4000;
+function pickEvidence(v) {
+  if (!v || typeof v !== 'object' || Array.isArray(v) || !Object.keys(v).length) return undefined;
+  const s = JSON.stringify(v);
+  return s.length <= EVIDENCE_MAX ? v : { cut: `${s.slice(0, EVIDENCE_MAX)}… (${s.length} chars; the rest is in the step's .out file)` };
 }
 
 module.exports = { judgeUnitTests, judgeReport };

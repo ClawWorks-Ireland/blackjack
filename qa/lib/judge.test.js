@@ -93,6 +93,26 @@ test('AC7 judgeReport: non-JSON output, exit 0 and exit 1 -> same { ok, detail }
   assert.deepEqual(judgeReport({ code: 1, text: 'x { broken' }), { ok: false, detail: 'exit 1: x { broken' });
 });
 
+test('judgeReport: a top-level evidence object is passed through and does not change the verdict', () => {
+  const ev = { 'AC6 seeded': { seed: 's1', dealt: 0, reproRoundsDelta: 1 } };
+  const r = judgeReport({ code: 0, text: rep({ checks: chk(true, true), evidence: ev }) });
+  assert.deepEqual(r, { ok: true, detail: '2/2 checks', failed: [], evidence: ev });
+  const bad = judgeReport({ code: 1, text: rep({ checks: chk(true, false), evidence: ev }) });
+  assert.equal(bad.ok, false);
+  assert.deepEqual(bad.evidence, ev);
+});
+
+test('judgeReport: empty, array or missing evidence adds no key; oversized evidence is cut', () => {
+  for (const evidence of [undefined, null, {}, [], 'x']) {
+    const r = judgeReport({ code: 0, text: rep({ checks: chk(true), evidence }) });
+    assert.equal('evidence' in r, false, JSON.stringify(evidence));
+  }
+  const big = judgeReport({ code: 0, text: rep({ checks: chk(true), evidence: { s: 'y'.repeat(5000) } }) });
+  assert.equal(typeof big.evidence.cut, 'string');
+  assert.ok(big.evidence.cut.length < 4200);
+  assert.match(big.evidence.cut, /chars; the rest is in the step's \.out file\)$/);
+});
+
 test('AC8 judgeReport: top-level failed [x] with all checks passing -> "N/N checks", failed []', () => {
   const r = judgeReport({ code: 0, text: rep({ checks: chk(true, true), failed: ['x'] }) });
   assert.deepEqual(r, { ok: true, detail: '2/2 checks', failed: [] });

@@ -13,6 +13,7 @@ const URL_ = process.argv[2];
 const checks = {};
 const put = (k, pass, detail) => { checks[k] = { pass, detail }; };
 const errors = [];
+const evidence = {};   // values for the record, not judged (qa/lib/judge.js pickEvidence)
 
 const enabled = (p, s) => p.$eval(s, (e) => !e.disabled && !e.hidden && e.offsetParent !== null).catch(() => false);
 const reportOpen = (p) => p.$eval('#report', (d) => d.open).catch(() => false);
@@ -341,6 +342,8 @@ const record = (name, res) => put(name, res.pass, {
       if (sp) await sp.close().catch(() => {});
 
       put('AC6 session report has no grace window', ac6Verdict(randomDetail), { ...randomDetail, seeded });
+      // #189 AC-2/AC-4 evidence, also in summary.json and so in the qa comment (qa/lib/judge.js pickEvidence).
+      evidence['AC6 seeded'] = seeded;
     }
     // AC7: a held Enter (auto-repeat) deals exactly one round.
     {
@@ -372,6 +375,6 @@ const record = (name, res) => put(name, res.pass, {
   }
   await b.close();
   const failed = Object.entries(checks).filter(([, v]) => !v.pass).map(([k]) => k);
-  console.log(JSON.stringify({ failed, checks, errors }, null, 1));
+  console.log(JSON.stringify({ failed, checks, errors, evidence }, null, 1));
   process.exit(failed.length || errors.length ? 1 : 0);
 })();
