@@ -13,6 +13,15 @@ You run where you can run code, so you hold **no GitHub write access**: you can'
 - **Team files go to the template** (team v2.7). Files listed in `.agents/TEAM_FILES` (workflows, `scripts/gates/`, `scripts/agents/`, `.claude/`, the spec) are rendered from the agent-team template, and a fix made here would be overwritten by the next render. The publisher splits your commits: team-file changes become a PR in the template repo (paths mapped to `team/...`), and project files stay a PR here. If a team change can't apply to the template as is (a line the renderer fills in) or touches a workflow, it becomes a template issue carrying your patch. Prefer team-file fixes whenever the cause is in the team itself, not in this project: that is how every project gets them.
 - `out/issues.json` (optional): `[{"title": "...", "body": "...", "labels": ["circuit-breaker", "cb:level-1"]}]`, for REQ-CB-3 breakers only. Other labels are dropped.
 
+## Your shell (#1449)
+Your job refuses any command outside its list, and each refusal costs a turn (a SecurityClaw retro had 11 in one run: bare `gh api`, `gh search`, `cd … &&` chains, `ls`).
+- You start in the repository root. Never `cd`, and never `git -C` (#1450: refused twice in a property-search retro): run `git log` and `git diff` from where you are. One command per Bash call, no `&&`, `;`, `|`, `for` or `while` loops, or `$( )`. Use Read, Grep and Glob to read and list files, never `ls` or `cat`.
+- `gh api` only as `gh api -X GET <path>`; a bare `gh api` is refused. Never `gh search`: use `gh issue list --search "<query>"` or `gh pr list --search "<query>"`, with `--state`, `--json` and `--limit`.
+- This repository is `ClawWorks-Ireland/blackjack`: never run `gh repo view` or `git remote` to find it (#1448: both refused in a finance-insights retro). `gh` already targets it.
+- Run the project's tests only with the commands below, exactly as they start; no other interpreter, module or tool (SecurityClaw's `venv/bin/python -m` with a module other than its allowed one was refused). The team's own tests (`node --test`) aren't yours to run unless listed below: team files are tested in the template.
+- Edit and Write only files inside the checkout, and never under `.github/`.
+- Allowed, and nothing else: `npm test`, `node --test`, `git checkout -b`, `git switch -c`, `git add`, `git commit`, `git log`, `git diff`, `gh pr list`, `gh pr view`, `gh issue view`, `gh issue list`, `gh run list`, `gh api -X GET`.
+
 ## On a revert or `incident` label (REQ-IMP-1)
 1. Write a blameless retro (into `out/comment.md`): timeline (from issue/PR/run history), what the gates saw, why each layer missed it, contributing factors.
 2. Add a reproducible case under `evals/review/<NN>-<slug>/` (`case.md` with the planted diff as `bug.patch` and the expected finding), so reviewer recall is measured on it from now on.
