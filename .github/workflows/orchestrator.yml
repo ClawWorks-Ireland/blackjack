@@ -5,7 +5,7 @@ on:
   schedule:
     - cron: '7 * * * *'      # hourly, 24x7, in this project's slot of the hour (render.js); the 08:00 Dublin digest hour is checked below (DST-safe)
   issues:
-    types: [opened, labeled, closed]
+    types: [opened, labeled, closed]   # a team App's label waits for the hourly sweep (the job's if, #1451)
   pull_request_target:
     types: [closed]
   issue_comment:
@@ -27,10 +27,18 @@ jobs:
     # never takes the single pending slot from a real one.
     # Its own issue actions (labels the ladder or a sweep adds, issues it opens or closes) don't start
     # another sweep: the next sweep picks them up (template#12 review item 9).
+    # Nor does a label another team App adds (#1451: the orchestrator was 58-87% of each project's cost in the week to
+    # 2026-12-08, target 30%). Each of the team's own labels (status:*, ask-bounced, needs-replan, ladder-paused, …) was
+    # a full model sweep. Such a label updates the issue, so the next hourly sweep's sweep-check (which judges only
+    # scheduled and dispatched sweeps, never these event runs) sees it and runs the model then, once for all of them:
+    # at most an hour later, the REQ-COMMS-5 sweep that catches dropped events anyway. Labels from people, and from the console App
+    # (Delmar's own actions), still sweep at once, as do issues opened or closed and merged PRs.
     if: >-
       (github.event_name != 'issue_comment' ||
        (github.event.comment.user.login == 'delmarolivier' && !startsWith(github.event.comment.body, '/security-waive'))) &&
-      !(github.event_name == 'issues' && github.event.sender.login == 'clawworks-orchestrator[bot]')
+      !(github.event_name == 'issues' && github.event.sender.login == 'clawworks-orchestrator[bot]') &&
+      !(github.event_name == 'issues' && github.event.action == 'labeled' &&
+        endsWith(github.event.sender.login, '[bot]') && github.event.sender.login != 'clawworks-console[bot]')
     concurrency:
       group: orchestrator
       cancel-in-progress: false
