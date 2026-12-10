@@ -1901,7 +1901,7 @@ test('sweepNeeded: a sweep after one that didn\'t finish runs the model, whateve
   }
 });
 
-test('orchestrator.yml: a label another team App adds waits for the hourly sweep; people, the console and opens/closes sweep at once (#1451)', () => {
+test('orchestrator.yml: a team App\'s label, issue open or close and PR close wait for the hourly sweep; people and the console sweep at once (#1451, #1494)', () => {
   const y = fs.readFileSync(path.join(__dirname, '../../.github/workflows/orchestrator.yml'), 'utf8');
   const cond = y.match(/\n  sweep:\n[^]*?\n    if: >-\n((?:      [^\n]*\n)+)/);
   assert.ok(cond, 'the sweep job has a folded if');
@@ -1918,9 +1918,21 @@ test('orchestrator.yml: a label another team App adds waits for the hourly sweep
   assert.equal(judge(issues('labeled', owner)), true, 'Delmar\'s label sweeps');
   assert.equal(judge(issues('labeled', 'someone')), true, 'a person\'s label sweeps');
   assert.equal(judge(issues('labeled', 'clawworks-console[bot]')), true, 'the console acts for Delmar: sweeps');
-  assert.equal(judge(issues('opened', 'clawworks-planner[bot]')), true, 'a team App opening an issue sweeps');
-  assert.equal(judge(issues('closed', 'clawworks-planner[bot]')), true, 'a team App closing an issue sweeps');
-  assert.equal(judge({ name: 'pull_request_target', action: 'closed', sender: { login: 'clawworks-release-manager[bot]' } }), true, 'a merged PR sweeps');
+  // #1494: the share was still 57-87% after #1451, so a team App's opens, closes and merges wait for the hourly sweep too.
+  const pr = (login) => ({ name: 'pull_request_target', action: 'closed', sender: { login } });
+  assert.equal(judge(issues('opened', 'clawworks-planner[bot]')), false, 'a team App opening an issue: no sweep (#1494)');
+  assert.equal(judge(issues('closed', 'clawworks-planner[bot]')), false, 'a team App closing an issue: no sweep (#1494)');
+  assert.equal(judge(issues('opened', 'clawworks-orchestrator[bot]')), false, 'its own issue: no sweep (template#12)');
+  assert.equal(judge(pr('clawworks-release-manager[bot]')), false, 'a PR a team App merged: no sweep (#1494)');
+  assert.equal(judge(pr('github-actions[bot]')), false, 'any bot: no sweep');
+  for (const a of ['opened', 'closed']) {
+    assert.equal(judge(issues(a, owner)), true, `Delmar's ${a} issue sweeps`);
+    assert.equal(judge(issues(a, 'someone')), true, `a person's ${a} issue sweeps`);
+    assert.equal(judge(issues(a, 'clawworks-console[bot]')), true, `the console's ${a} issue sweeps`);
+  }
+  assert.equal(judge(pr(owner)), true, 'a PR Delmar merged sweeps');
+  assert.equal(judge(pr('clawworks-console[bot]')), true, 'a PR the console merged sweeps');
+  assert.equal(judge({ name: 'workflow_dispatch', sender: { login: 'clawworks-console[bot]' } }), true, 'a watcher dispatch (forced nudge) still runs');
   assert.equal(judge({ name: 'issue_comment', comment: { user: { login: owner }, body: 'yes' }, sender: { login: owner } }), true);
   assert.equal(judge({ name: 'issue_comment', comment: { user: { login: 'clawworks-planner[bot]' }, body: 'x' }, sender: { login: 'clawworks-planner[bot]' } }), false);
   assert.equal(judge({ name: 'schedule' }), true);
@@ -1929,6 +1941,8 @@ test('orchestrator.yml: a label another team App adds waits for the hourly sweep
   const g = fs.readFileSync(path.join(__dirname, 'gate.js'), 'utf8');
   const body = g.slice(g.indexOf("commands['sweep-check']"), g.indexOf("commands['carry-over']"));
   assert.match(body, /const SWEEPS = \['schedule', 'workflow_dispatch'\];[^]*\.filter\(\(r\) => SWEEPS\.includes\(r\.event\)\)/);
+  // ...and it reads issues and PRs of every state, so a closed issue or merged PR whose event was skipped is a change (#1494).
+  assert.match(body, /\/issues\?state=all&/);
 });
 
 test('orchestrator.yml: a sweep asks sweep-check before the model runs, forced dispatches and a failed check run it', () => {

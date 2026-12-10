@@ -5,7 +5,7 @@ on:
   schedule:
     - cron: '7 * * * *'      # hourly, 24x7, in this project's slot of the hour (render.js); the 08:00 Dublin digest hour is checked below (DST-safe)
   issues:
-    types: [opened, labeled, closed]   # a team App's label waits for the hourly sweep (the job's if, #1451)
+    types: [opened, labeled, closed]   # a team App's label, open or close waits for the hourly sweep (the job's if, #1451, #1494)
   pull_request_target:
     types: [closed]
   issue_comment:
@@ -31,13 +31,15 @@ jobs:
     # 2026-12-08, target 30%). Each of the team's own labels (status:*, ask-bounced, needs-replan, ladder-paused, …) was
     # a full model sweep. Such a label updates the issue, so the next hourly sweep's sweep-check (which judges only
     # scheduled and dispatched sweeps, never these event runs) sees it and runs the model then, once for all of them:
-    # at most an hour later, the REQ-COMMS-5 sweep that catches dropped events anyway. Labels from people, and from the console App
-    # (Delmar's own actions), still sweep at once, as do issues opened or closed and merged PRs.
+    # at most an hour later, the REQ-COMMS-5 sweep that catches dropped events anyway.
+    # Since #1494 the same holds for an issue a team App opens or closes and a PR a team App merges or closes: the share
+    # was still 57-87% in the week to 2026-12-09. Each is an update sweep-check reads (it lists issues and PRs of every
+    # state), so the next hourly sweep acts on it. Only people and the console App (Delmar's own actions) sweep at once:
+    # his label, issue, merge or comment is where someone waits on the team.
     if: >-
       (github.event_name != 'issue_comment' ||
        (github.event.comment.user.login == 'delmarolivier' && !startsWith(github.event.comment.body, '/security-waive'))) &&
-      !(github.event_name == 'issues' && github.event.sender.login == 'clawworks-orchestrator[bot]') &&
-      !(github.event_name == 'issues' && github.event.action == 'labeled' &&
+      !((github.event_name == 'issues' || github.event_name == 'pull_request_target') &&
         endsWith(github.event.sender.login, '[bot]') && github.event.sender.login != 'clawworks-console[bot]')
     concurrency:
       group: orchestrator
