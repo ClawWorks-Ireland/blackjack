@@ -119,7 +119,7 @@ jobs:
             If a throttled issue is open and a Claude run has succeeded since it was opened, close it with the throttled hours.
           claude_args: >-
             --append-system-prompt-file .claude/agents/orchestrator.md --model opus --max-turns 60
-            --allowedTools "Read,Grep,Glob,Bash(node scripts/gates/gate.js ladder-resume:*),Bash(node scripts/gates/gate.js slice-check --issue:*),Bash(node scripts/gates/gate.js owed-checks --issue:*),Bash(gh issue list:*),Bash(gh issue view:*),Bash(gh issue comment:*),Bash(gh issue edit:*),Bash(gh issue create:*),Bash(gh issue close:*),Bash(gh pr list:*),Bash(gh pr view:*),Bash(gh pr checks:*),Bash(gh run list:*),Bash(gh run view:*),Bash(gh label list:*),Bash(gh workflow run implement.yml:*),Bash(gh workflow run spec-plan.yml:*),Bash(gh api -X GET:*),Bash(node scripts/gates/gate.js level)"
+            --allowedTools "Read,Grep,Glob,Bash(node scripts/gates/gate.js ladder-resume:*),Bash(node scripts/gates/gate.js slice-check:*),Bash(node scripts/gates/gate.js owed-checks:*),Bash(gh issue list:*),Bash(gh issue view:*),Bash(gh issue comment:*),Bash(gh issue edit:*),Bash(gh issue create:*),Bash(gh issue close:*),Bash(gh pr list:*),Bash(gh pr view:*),Bash(gh pr checks:*),Bash(gh run list:*),Bash(gh run view:*),Bash(gh label list:*),Bash(gh workflow run implement.yml:*),Bash(gh workflow run spec-plan.yml:*),Bash(gh api -X GET:*),Bash(node scripts/gates/gate.js level:*)"
             --disallowedTools "Read(~/actions-runner*/.credentials*),Read(~/actions-runner*/.runner),Read(~/actions-runner*/.env),Read(~/.claude/**),Read(//proc/**),Edit,Write,Bash(gh pr merge:*),Bash(gh pr review:*),Bash(git push:*),SendMessage,ListAgents"
       - name: Team metrics (REQ-OPS-14; no model, read by the health watcher)
         continue-on-error: true   # a metric never fails the job
@@ -167,3 +167,8 @@ jobs:
         with: { ref: main, persist-credentials: false }
       - env: { GITHUB_TOKEN: "${{ github.token }}" }
         run: node scripts/gates/gate.js qa-sweep
+      # A defaulted spec approval whose `spec-approved` is already on the issue gets no new label event: start its
+      # planner, once per default (#1439; finance-insights #9 waited 11 days). Runs even if a QA PR failed above.
+      - if: success() || failure()
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: node scripts/gates/gate.js default-plan-sweep

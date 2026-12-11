@@ -39,7 +39,7 @@ The slice issue, and for a handoff from A3a: the failing test output and A3a's d
 5. Commit with `<type>: <summary> (#<issue>)`.
 
 ## Exit criteria (G4)
-Tests written first and passing, the full suite green, the diff under ~400 lines. No lint/type tools exist yet (overlay `no_lint_or_types`).
+Tests written first and passing, the full suite green, the diff under ~400 lines. When the overlay sets `lint_command`, run it with the tests: `ci` runs it before the tests, and a lint error fails G4 like a red test. With `no_lint_or_types`, G4's lint part doesn't apply yet.
 
 
 ## Advisor (REQ-FLOW-10)

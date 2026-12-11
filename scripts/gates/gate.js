@@ -27,6 +27,7 @@
  *   gate.js pure-update --pr N --sha S               pure=true if the head only merged the base branch in
  *   gate.js review-retry --run ID --context C [--dry]   retry a review that failed on infrastructure, once
  *   gate.js spec-check --issue N   may the orchestrator approve this spec (declared TIER 0/1, no needs-human)
+ *                                  [--default-only [--claim]]: only a console ask default counts (#1439)
  *   gate.js repro-run --candidates F --head DIR --base DIR --user U --out F   run hunters' checks as sandbox user U (no API; sandbox VM)
  *   gate.js publish --patch F --issue N --implementer local|claude [--pr N]   push a verified slice and open/update its PR (App token step)
  *   gate.js throttle-check --file F           REQ-CB-4: open the `throttled` issue if F shows a usage limit
@@ -392,7 +393,7 @@ commands['sweep-check'] = async () => {
   if (!SWEEPS.includes(process.env.EV)) return out({ run: true, why: `a ${process.env.EV || 'manual'} event` });
   if (process.env.FORCE === 'true') return out({ run: true, why: 'a dispatch that asked for the model (force)' });
   const self = process.env.GITHUB_RUN_ID || null;
-  let prevStart = null, prevConclusion = null, items = null, runs = null;
+  let prevStart = null, prevConclusion = null, items = null, runs = null, events = null, comments = null;
   try {
     const sweeps = ((await gh('GET', repo('/actions/workflows/orchestrator.yml/runs?per_page=20'))).workflow_runs || []).filter((r) => SWEEPS.includes(r.event));
     const prev = sweeps.find((r) => String(r.id) !== String(self) && (r.run_started_at || r.created_at));
@@ -408,9 +409,21 @@ commands['sweep-check'] = async () => {
       items = await gh('GET', repo(`/issues?state=all&sort=updated&direction=desc&per_page=100&since=${encodeURIComponent(prevStart)}`));
       const page = (await gh('GET', repo('/actions/runs?per_page=100'))).workflow_runs || [];
       runs = page.length < 100 || page.some((r) => Date.parse(r.created_at) <= Date.parse(prevStart)) ? page : null;
+      // Who made each item's changes, so the last sweep's own edits don't make this one run (#1540, G.sweepOwnChange).
+      // Read only when an item changed. A page that may not reach back to prevStart stays unread (null): then every
+      // update counts, as before. The repo's events come newest first; a full page must show that order and reach back.
+      if (Array.isArray(items) && items.length) {
+        try {
+          const ev = await gh('GET', repo('/issues/events?per_page=100'));
+          const desc = Array.isArray(ev) && ev.every((e, i) => i === 0 || !(Date.parse(e.created_at) > Date.parse(ev[i - 1].created_at)));
+          events = Array.isArray(ev) && (ev.length < 100 || (desc && ev.some((e) => Date.parse(e.created_at) <= Date.parse(prevStart)))) ? ev : null;
+          const cm = await gh('GET', repo(`/issues/comments?sort=updated&direction=desc&per_page=100&since=${encodeURIComponent(prevStart)}`));
+          comments = Array.isArray(cm) && cm.length < 100 ? cm : null;
+        } catch (e) { events = comments = null; console.error(`sweep-check: who changed what is unread: ${e.message}`); }
+      }
     }
   } catch (e) { console.error(`sweep-check: ${e.message}`); }
-  const r = G.sweepNeeded({ now: new Date(), prevStart, prevConclusion, items, runs, digest: args.digest === 'true', self });
+  const r = G.sweepNeeded({ now: new Date(), prevStart, prevConclusion, items, runs, events, comments, digest: args.digest === 'true', self });
   console.error(`sweep-check: ${r.run ? 'run' : 'skip'}: ${r.why}`);
   out(r);
 };
@@ -807,19 +820,29 @@ commands['review-retry'] = async () => {
 // REQ-COORD-5 (team v2.15.2): or Delmar's latest ask, an orchestrator ask recommending approval
 // (`DEFAULT-CHOICE: approve-spec`), was settled by the console's default (lib.js specApprovalDefaulted).
 const overlayText = (key) => (projectMd().match(new RegExp(`^${key}:\\s*([\\w-]+)`, 'm')) || [])[1] || '';
+const defaultOverlay = () => ({ hours: overlayNumber('ask_default_hours', 0), scope: overlayText('ask_default_scope') });
+const defaultPlanBody = (n, askId, via) => `${G.DEFAULT_PLAN_MARKER(askId)}\nROLE: Orchestrator (A0)   ITEM: #${n}   RESULT: done\n` +
+  `WHAT CHANGED: the spec's approval was settled by the console's ask default, so the planner starts (via ${via}; REQ-COORD-5, template #1439).\n` +
+  'NEXT: A2 Planner: plan the approved spec. This default starts no second planner run.';
 commands['spec-check'] = async () => {
   const no = (why) => { console.log('ok=false'); console.error(`spec-check: ${why}`); };
   const issue = await gh('GET', repo(`/issues/${args.issue}`));
   const labels = issue.labels.map((l) => l.name);
   if (labels.includes('needs-human')) return no('the issue needs Delmar');
   // REQ-COORD-5: after the needs-human check (A7 sec-2 on blackjack#150), and never for these.
-  const never = labels.filter((l) => ['incident', 'security', 'circuit-breaker'].includes(l) || l.startsWith('cb:'));
+  // The never-default labels and the one-run-per-default claim are lib.js defaultPlanDecision (#1439).
   const comments = (await all(repo(`/issues/${args.issue}/comments`))).map((c) => ({ id: c.id, login: c.user && c.user.login, body: c.body }));
-  if (!never.length && G.specApprovalDefaulted(comments, { hours: overlayNumber('ask_default_hours', 0), scope: overlayText('ask_default_scope') })) {
-    console.error('spec-check: approval settled by the ask default (REQ-COORD-5)');
+  const d = G.defaultPlanDecision(labels, comments, defaultOverlay());
+  if (d.plan) {
+    // `--claim` (spec-plan's route): the claim goes up before ok=true, so the hourly sweep never plans it a second time.
+    if (args.claim) await gh('POST', repo(`/issues/${args.issue}/comments`), { body: defaultPlanBody(args.issue, d.ask.id, 'the orchestrator\'s `spec-approved`') });
+    console.error(`spec-check: ${d.why}`);
     console.log('ok=true');
     return;
   }
+  // `--default-only` (#1439): spec-plan uses it at every level, since REQ-COORD-5 has the orchestrator act "as if H
+  // had chosen" the default; the TIER path below stays behind spec-plan's Level 2/3 check.
+  if (args['default-only']) return no(d.why);
   if (labels.includes('tier:2')) return no('the issue is Tier 2');
   const specs = (await all(repo(`/issues/${args.issue}/comments`)))
     .filter((c) => c.user && c.user.login === 'clawworks-spec-writer[bot]' && /^\s*#*\s*Spec\b/m.test(c.body || ''));
@@ -827,6 +850,26 @@ commands['spec-check'] = async () => {
   if (tier === null) return no('the spec declares no TIER line');
   if (tier >= 2) return no('the spec is Tier 2');
   console.log('ok=true');
+};
+
+// Defaulted spec approvals already labelled (template #1439; model-free, run hourly by orchestrator.yml's qa-sweep
+// job). An issue whose `spec-approved` arrived before spec-plan counted a default at every level (finance-insights
+// #9: label and default both there, never planned) gets no new label event, so this starts its planner: once per
+// default, with the same claim spec-plan's route posts (lib.js defaultPlanDecision).
+commands['default-plan-sweep'] = async () => {
+  let failed = 0;
+  for (const it of await all(repo('/issues?state=open&labels=spec-approved'))) {
+    if (it.pull_request) continue;
+    try {
+      const comments = (await all(repo(`/issues/${it.number}/comments`))).map((c) => ({ id: c.id, login: c.user && c.user.login, body: c.body }));
+      const d = G.defaultPlanDecision(it.labels || [], comments, defaultOverlay());
+      if (!d.plan) continue;
+      console.log(`#${it.number}: ${d.why}; ${args.dry ? 'would dispatch' : 'dispatching'} the planner`);
+      if (args.dry) continue;
+      await markThenDispatch(it.number, defaultPlanBody(it.number, d.ask.id, 'the hourly default-plan sweep'), 'spec-plan.yml', { issue: String(it.number), role: 'plan' });
+    } catch (e) { failed++; console.error(`#${it.number}: ${e.message}`); }
+  }
+  if (failed) throw new Error(`default-plan-sweep: ${failed} issue(s) failed; the next sweep retries them`);
 };
 
 commands['repro-run'] = async () => {
