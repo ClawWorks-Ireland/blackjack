@@ -692,6 +692,32 @@ test('REQ-COORD-5: a spec approval settles by default only on an orchestrator as
   assert.equal(G.specApprovalDefaulted([spec, { ...ask, login: 'clawworks-spec-writer[bot]' }, dflt], ON, 'delmar'), false, 'asked by another bot');
 });
 
+test('#1439: a defaulted spec approval plans once per default, never past needs-human or the never-default labels', () => {
+  const spec = { id: 1, login: 'clawworks-spec-writer[bot]', body: '## Spec\nTIER: 2' };
+  const ask = { id: 2, login: 'clawworks-orchestrator[bot]', body: 'NEXT: @delmar, approve the spec? (A, recommended) yes\nDEFAULT-CHOICE: approve-spec' };
+  const dflt = { id: 3, login: 'clawworks-console[bot]', body: '<!-- ask-default:2 choice:approve-spec -->\nNo answer' };
+  const ON = { hours: 48, scope: 'all' };
+  const d = G.defaultPlanDecision(['spec-approved'], [spec, ask, dflt], ON, 'delmar');
+  assert.equal(d.plan, true, d.why);
+  assert.equal(d.ask.id, 2);
+  // the claim, by the gate bot only: a look-alike from anyone else claims nothing
+  const claim = { id: 4, login: 'github-actions[bot]', body: `${G.DEFAULT_PLAN_MARKER(2)}\nplanned` };
+  assert.equal(G.defaultPlanDecision(['spec-approved'], [spec, ask, dflt, claim], ON, 'delmar').plan, false, 'claimed: one run per default');
+  assert.equal(G.defaultPlanDecision(['spec-approved'], [spec, ask, dflt, { ...claim, login: 'clawworks-orchestrator[bot]' }], ON, 'delmar').plan, true, 'a forged claim');
+  // a new ask defaulted after the claim is a new default
+  const ask2 = { ...ask, id: 5 }; const dflt2 = { ...dflt, id: 6, body: '<!-- ask-default:5 choice:approve-spec -->' };
+  assert.equal(G.defaultPlanDecision([], [spec, ask, dflt, claim, ask2, dflt2], ON, 'delmar').plan, true, 'a later default');
+  for (const l of ['needs-human', 'security', 'incident', 'circuit-breaker', 'cb:rounds']) {
+    assert.equal(G.defaultPlanDecision([{ name: l }], [spec, ask, dflt], ON, 'delmar').plan, false, l);
+  }
+  assert.equal(G.defaultPlanDecision([], [spec, ask, dflt], { hours: 0, scope: 'all' }, 'delmar').plan, false, 'defaults off');
+  assert.equal(G.defaultPlanDecision([], [spec, ask], ON, 'delmar').plan, false, 'no default posted');
+  const planned = { id: 7, login: 'clawworks-planner[bot]', body: 'ROLE: Planner (A2)   RESULT: done' };
+  assert.equal(G.defaultPlanDecision([], [spec, ask, dflt, planned], ON, 'delmar').plan, false, 'planned before claims existed');
+  assert.equal(G.defaultPlanDecision([], [spec, planned, ask, dflt], ON, 'delmar').plan, true, 'a planner run before the default');
+  assert.equal(G.DEFAULT_PLAN_MARKER('7"-->x'), '<!-- default-plan:7 -->', 'only digits in the marker');
+});
+
 test('REQ-OPS-15: an exact template re-render carries the template approval; nothing else does', () => {
   const head = 'c'.repeat(40);
   const tr = (state, login = 'github-actions[bot]') => ({ context: 'template-render', state, creator: { login }, updated_at: '2026-11-22T01:00:00Z' });
@@ -1859,7 +1885,7 @@ test('sweepNeeded: a scheduled sweep runs the model only when something changed 
   const quiet = { now: at(10), prevStart, prevConclusion: 'success', items: [], runs: [], self: 900 };
   assert.equal(G.sweepNeeded(quiet).run, false, 'nothing changed: no model run');
   assert.match(G.sweepNeeded(quiet).why, /nothing changed since the last sweep/);
-  // a change by anyone, the orchestrator's own included (it leaves its effects to the next sweep)
+  // a change by anyone (the orchestrator's own, when who made it is unread: #1540 below)
   assert.equal(G.sweepNeeded({ ...quiet, items: [{ number: 5, updated_at: '2026-12-01T09:40:00Z', labels: [] }] }).run, true);
   assert.equal(G.sweepNeeded({ ...quiet, items: [{ number: 5, updated_at: 'garbage', labels: [] }] }).run, true, 'an unreadable date counts as a change');
   // the watcher's own clockwork doesn't count
@@ -1879,6 +1905,46 @@ test('sweepNeeded: a scheduled sweep runs the model only when something changed 
   assert.equal(G.sweepNeeded({ ...quiet, items: null }).run, true, 'unread items');
   assert.equal(G.sweepNeeded({ ...quiet, runs: null }).run, true, 'unread runs');
   assert.equal(G.sweepNeeded({ ...quiet, prevStart: 'garbage' }).run, true);
+});
+
+test('sweepNeeded: the last sweep\'s own edits don\'t make the next one run the model (#1540)', () => {
+  const O = 'clawworks-orchestrator[bot]';
+  const quiet = { now: new Date('2026-12-01T10:20:00Z'), prevStart: '2026-12-01T09:20:00Z', prevConclusion: 'success', runs: [], self: 900 };
+  const url = (n) => `https://api.github.com/repos/o/r/issues/${n}`;
+  // The incident: the 09:20 sweep labelled #5 and commented on it, and the 10:20 sweep ran the model for that alone.
+  const item = { number: 5, updated_at: '2026-12-01T09:26:01Z', created_at: '2026-11-30T08:00:00Z', user: { login: 'clawworks-planner[bot]' }, labels: [] };
+  const ev = [{ event: 'labeled', actor: { login: O }, created_at: '2026-12-01T09:25:00Z', issue: { number: 5 } },
+    { event: 'mentioned', actor: { login: 'delmarolivier' }, created_at: '2026-12-01T09:26:00Z', issue: { number: 5 } }];
+  const cm = [{ user: { login: O }, created_at: '2026-12-01T09:26:00Z', updated_at: '2026-12-01T09:26:00Z', issue_url: url(5) }];
+  const own = { ...quiet, items: [item], events: ev, comments: cm };
+  assert.equal(G.sweepNeeded(own).run, false, 'only its own label and comment (and the mention they caused): no model run');
+  assert.equal(G.sweepNeeded({ ...quiet, items: [item] }).run, true, 'without the events and comments, before #1540: it ran');
+  assert.equal(G.sweepNeeded({ ...own, events: null }).run, true, 'events unread: every update counts');
+  assert.equal(G.sweepNeeded({ ...own, comments: null }).run, true, 'comments unread: every update counts');
+  // anyone else's change on the same item still counts
+  for (const login of ['delmarolivier', 'clawworks-planner[bot]', 'clawworks-console[bot]', 'clawworks-release-manager[bot]'])
+    assert.equal(G.sweepNeeded({ ...own, events: [...ev, { event: 'labeled', actor: { login }, created_at: '2026-12-01T09:40:00Z', issue: { number: 5 } }] }).run, true, `a label by ${login}`);
+  assert.equal(G.sweepNeeded({ ...own, comments: [...cm, { user: { login: 'delmarolivier' }, updated_at: '2026-12-01T09:24:00Z', issue_url: url(5) }] }).run, true, 'his comment, even before its own');
+  assert.equal(G.sweepNeeded({ ...own, items: [{ ...item, updated_at: '2026-12-01T09:50:00Z' }] }).run, true, 'an update after its last act that nothing attributes (a push, a body edit)');
+  assert.equal(G.sweepNeeded({ ...own, events: [], comments: [] }).run, true, 'an update nothing attributes at all');
+  assert.equal(G.sweepNeeded({ ...own, items: [{ ...item, created_at: '2026-12-01T09:30:00Z' }] }).run, true, 'an issue another App opened since');
+  // an issue it opened itself, and nothing else touched
+  assert.equal(G.sweepNeeded({ ...quiet, items: [{ number: 9, created_at: '2026-12-01T09:30:00Z', updated_at: '2026-12-01T09:30:00Z', user: { login: O }, labels: [] }], events: [], comments: [] }).run, false, 'an issue it opened');
+  // another item's events don't make this one its own; an older act doesn't either
+  assert.equal(G.sweepNeeded({ ...own, events: ev.map((e) => ({ ...e, issue: { number: 6 } })), comments: [] }).run, true, 'acts on another item');
+  assert.equal(G.sweepNeeded({ ...own, events: [{ ...ev[0], created_at: '2026-12-01T09:00:00Z' }], comments: [] }).run, true, 'its act before the last sweep');
+  // a run its action started is still a change
+  assert.equal(G.sweepNeeded({ ...own, runs: [{ id: 1, name: 'implement', path: '.github/workflows/implement.yml', event: 'workflow_dispatch', created_at: '2026-12-01T09:27:00Z', updated_at: '2026-12-01T09:59:00Z' }] }).run, true, 'the implement run it dispatched');
+  // the 6-hourly sweep still runs, for what it left for later
+  assert.equal(G.sweepNeeded({ ...own, now: new Date('2026-12-01T12:20:00Z') }).run, true, '12:00 Dublin');
+});
+
+test('sweep-check reads who changed what, and leaves it unread when a page may not reach back (#1540)', () => {
+  const gate = require('fs').readFileSync(require('path').join(__dirname, 'gate.js'), 'utf8');
+  assert.match(gate, /\/issues\/events\?per_page=100/);
+  assert.match(gate, /\/issues\/comments\?sort=updated&direction=desc&per_page=100&since=/);
+  assert.match(gate, /comments = Array\.isArray\(cm\) && cm\.length < 100 \? cm : null/, 'a full page of comments is unread');
+  assert.match(gate, /G\.sweepNeeded\(\{[^}]*events, comments/, 'both reach sweepNeeded');
 });
 
 test('sweepNeeded: a project\'s own scheduled workflow is a change; only the named loops are clockwork (#785 rev-4)', () => {

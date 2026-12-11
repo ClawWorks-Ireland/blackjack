@@ -54,6 +54,9 @@ jobs:
               # orchestrator's approval counts only for a spec the spec writer declared TIER: 0/1 and an
               # issue that doesn't need Delmar (gate.js spec-check).
               if [ "$SENDER" = delmarolivier ]; then ROLE=plan
+              # REQ-COORD-5 (#1439): a spec approval settled by the console's ask default counts at every level. --claim
+              # posts the one-run-per-default marker, so the hourly default-plan sweep never starts it again.
+              elif [ "$SENDER" = 'clawworks-orchestrator[bot]' ] && [ "$(node scripts/gates/gate.js spec-check --issue "$ISSUE" --default-only --claim)" = ok=true ]; then ROLE=plan
               elif [ "$SENDER" = 'clawworks-orchestrator[bot]' ] && { [ "$LEVEL" -ge 3 ] || { [ "$LEVEL" -ge 2 ] && [ "$IS_FEATURE" != true ]; }; } \
                    && [ "$(node scripts/gates/gate.js spec-check --issue "$ISSUE")" = ok=true ]; then ROLE=plan
               else echo "spec-approved by $SENDER doesn't count here (Level $LEVEL; see spec-check)"; ROLE=""; fi ;;

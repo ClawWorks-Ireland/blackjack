@@ -1256,23 +1256,56 @@ function declaredSpecTier(specText) {
  * `comments` oldest first: [{ id, login, body }].
  */
 function specApprovalDefaulted(comments, overlay = {}, owner = OWNER) {
-  if (!(overlay.hours > 0) || overlay.scope !== 'all') return false;
+  return specApprovalDefaultAsk(comments, overlay, owner) !== null;
+}
+/** The orchestrator ask whose console default settled the spec's approval ({ id, ... }), or null (same rules). */
+function specApprovalDefaultAsk(comments, overlay = {}, owner = OWNER) {
+  if (!(overlay.hours > 0) || overlay.scope !== 'all') return null;
   const isSpec = (c) => c.login === 'clawworks-spec-writer[bot]' && /^\s*#*\s*Spec\b/m.test(c.body || '');
   let s = -1;
   comments.forEach((c, i) => { if (isSpec(c)) s = i; });
-  if (s < 0) return false;
+  if (s < 0) return null;
   const after = comments.slice(s + 1);
   // Only the owner's LATEST ask counts, and only while he hasn't answered it (AI review round 2 on blackjack#150):
   // a later ask, or any reply from him (or relayed for him), cancels an older default.
   const isAsk = (c) => /\[bot\]$/.test(c.login || '') && !['clawworks-console[bot]', 'github-actions[bot]'].includes(c.login) && (c.body || '').includes(`@${owner}`);
   let k = after.length - 1;
   while (k >= 0 && !isAsk(after[k])) k--;
-  if (k < 0) return false;
+  if (k < 0) return null;
   const ask = after[k];
-  if (ask.login !== 'clawworks-orchestrator[bot]' || !/^DEFAULT-CHOICE: approve-spec\s*$/m.test(ask.body || '')) return false;
+  if (ask.login !== 'clawworks-orchestrator[bot]' || !/^DEFAULT-CHOICE: approve-spec\s*$/m.test(ask.body || '')) return null;
   const later = after.slice(k + 1);
-  if (later.some((c) => c.login === owner || (c.login === 'clawworks-console[bot]' && /Posted by the console on Delmar's instruction/.test(c.body || '')))) return false;
-  return later.some((c) => c.login === 'clawworks-console[bot]' && (/<!-- ask-default:(\d+) choice:approve-spec -->/.exec(c.body || '') || [])[1] === String(ask.id));
+  if (later.some((c) => c.login === owner || (c.login === 'clawworks-console[bot]' && /Posted by the console on Delmar's instruction/.test(c.body || '')))) return null;
+  return later.some((c) => c.login === 'clawworks-console[bot]' && (/<!-- ask-default:(\d+) choice:approve-spec -->/.exec(c.body || '') || [])[1] === String(ask.id)) ? ask : null;
+}
+
+/**
+ * REQ-COORD-5 at every autonomy level (template #1439): does a console ask default start the planner on this issue?
+ * spec-plan.yml dropped the orchestrator's `spec-approved` below Level 2, so a defaulted approval never planned
+ * (finance-insights #3, #9, #82 waited 7 to 11 days). Exactly one planner run per default: the gate bot's claim
+ * `<!-- default-plan:<ask id> -->` is posted before the run starts (by spec-plan's route on the label, or by the
+ * orchestrator workflow's hourly sweep for an issue whose label is already there), and a claimed default never
+ * plans again. Returns { plan, ask, why }. `comments` oldest first: [{ id, login, body }].
+ */
+const DEFAULT_PLAN_MARKER = (askId) => `<!-- default-plan:${String(askId).replace(/\D/g, '')} -->`;
+const NEVER_DEFAULT_LABELS = ['incident', 'security', 'circuit-breaker'];
+function defaultPlanDecision(labels = [], comments = [], overlay = {}, owner = OWNER) {
+  const names = labels.map((l) => (typeof l === 'string' ? l : l.name));
+  if (names.includes('needs-human')) return { plan: false, ask: null, why: 'the issue needs Delmar' };
+  const never = names.filter((l) => NEVER_DEFAULT_LABELS.includes(l) || l.startsWith('cb:'));
+  if (never.length) return { plan: false, ask: null, why: `never by default (${never.join(', ')})` };
+  const ask = specApprovalDefaultAsk(comments, overlay, owner);
+  if (!ask) return { plan: false, ask: null, why: 'no ask default settles this spec' };
+  if (comments.some((c) => c.login === GATE_BOT && String(c.body || '').includes(DEFAULT_PLAN_MARKER(ask.id)))) {
+    return { plan: false, ask, why: `the planner already ran for the default of ask ${ask.id}` };
+  }
+  // A default planned before claims existed (at Level 2+ the label path already planned it): the planner's run comment
+  // after the default means it ran, so the sweep's first pass after this change re-plans nothing.
+  const dflt = comments.findIndex((c) => c.login === 'clawworks-console[bot]' && (/<!-- ask-default:(\d+) choice:approve-spec -->/.exec(c.body || '') || [])[1] === String(ask.id));
+  if (comments.slice(dflt + 1).some((c) => c.login === 'clawworks-planner[bot]')) {
+    return { plan: false, ask, why: `the planner has run since the default of ask ${ask.id}` };
+  }
+  return { plan: true, ask, why: `approval settled by the ask default of ask ${ask.id} (REQ-COORD-5)` };
 }
 
 /**
@@ -1709,9 +1742,9 @@ function digestDue(now = new Date(), lastStamp = null) {
  * the orchestrator was 61% of the projects' Claude cost (142 runs a day, $0.38 each). A sweep acts on what changed, so
  * one after an hour in which nothing changed, following a sweep that did its work, would only find what that one found.
  * It is skipped when the previous sweep succeeded and, since it started:
- *  - no issue or PR was updated, by anyone, the orchestrator included: it leaves its own actions' effects to the next
- *    sweep, so a sweep that acted is always followed by one. Issues the watcher rewrites on its own clock (the digest,
- *    `team-aging`, `team-waste`) don't count;
+ *  - no issue or PR was updated by anyone but the orchestrator itself (#1540, sweepOwnChange: until then a sweep that
+ *    acted was always followed by one, so a busy project's sweeps never went idle). Issues the watcher rewrites on its
+ *    own clock (the digest, `team-aging`, `team-waste`) don't count;
  *  - no workflow run started or finished, apart from this workflow and the scheduled loops (LOOPS). A finished check is
  *    a change the sweep acts on: it is how it sees a green PR. A project's own scheduled workflow (a nightly test, say)
  *    counts too: its failure is real news (#785 rev-4);
@@ -1719,11 +1752,39 @@ function digestDue(now = new Date(), lastStamp = null) {
  * changes with time alone (an ask's default, an aged item). Anything unread counts as a change: it never skips blind.
  * prevStart: ISO start of the previous sweep (scheduled or dispatched), or null. prevConclusion: the conclusion of that
  * run's `sweep` job (null while it runs). items: issues and PRs updated since then ({ number, updated_at, labels });
- * runs: recent runs ({ name, path, event, created_at, updated_at, id }); self: this run's id.
+ * runs: recent runs ({ name, path, event, created_at, updated_at, id }); self: this run's id. events, comments: what
+ * sweepOwnChange reads (null: unread, so every update counts).
  */
 const SWEEP_IGNORE_LABELS = ['digest', 'team-aging', 'team-waste'];
 const SWEEP_LOOPS = /(^|\/)(main-guard|merge|retro|pool-canary)\.yml$/;   // the scheduled loops besides this one
-function sweepNeeded({ now = new Date(), prevStart = null, prevConclusion = null, items = null, runs = null, digest = false, self = null, everyHours = 6 } = {}) {
+/**
+ * #1540: was every change to this issue or PR since the last sweep started the orchestrator's own? The sweep-check
+ * measured changes from the previous sweep's start, so the edits that sweep made itself (its labels, comments, closes
+ * and the issues it opened) made the next hourly sweep run the model, which acted on what it had just done and made
+ * the one after it run too: a busy project's sweeps never went idle, and the orchestrator stayed 52-90% of five
+ * projects' cost in the week to 2026-12-10 (target 30%), after #1451 and #1494 cut the event sweeps. Its own edits are
+ * not news to it. Anyone else's change on the same item still counts, and so does an update nothing attributes (a
+ * push, a body edit): only an item whose attributed changes since `since` are all the orchestrator App's, the latest
+ * of them at its updated_at, is its own. A run its action started (implement, a review) is still a change below.
+ * What it leaves for a later sweep with no other change waits for the 6-hourly one (orchestrator.md).
+ * events: the repo's issue events since the last sweep ({ event, actor, created_at, issue: { number } }); comments:
+ * issue comments updated since then ({ user, created_at, updated_at, issue_url }). Either unread (null): never its own.
+ */
+const SWEEP_SIDE_EVENTS = ['mentioned', 'subscribed', 'unsubscribed'];   // a consequence of a comment, not a change
+function sweepOwnChange(item, since, events, comments, bot = ORCH_BOT) {
+  if (!Array.isArray(events) || !Array.isArray(comments)) return false;
+  const updated = Date.parse(item.updated_at);
+  if (!Number.isFinite(updated)) return false;
+  const after = (t) => Date.parse(t) > since;
+  const acts = [];
+  if (after(item.created_at)) acts.push({ login: item.user && item.user.login, at: item.created_at });
+  for (const e of events) if (e && e.issue && e.issue.number === item.number && after(e.created_at) && !SWEEP_SIDE_EVENTS.includes(e.event)) acts.push({ login: e.actor && e.actor.login, at: e.created_at });
+  for (const c of comments) if (c && Number((/\/issues\/(\d+)$/.exec(c.issue_url || '') || [])[1]) === item.number && after(c.updated_at)) acts.push({ login: c.user && c.user.login, at: c.updated_at });
+  if (!acts.length || acts.some((a) => a.login !== bot)) return false;
+  // updated_at lands within a second or two of the change that set it; a later update is something unattributed.
+  return updated <= Math.max(...acts.map((a) => Date.parse(a.at))) + 10000;
+}
+function sweepNeeded({ now = new Date(), prevStart = null, prevConclusion = null, items = null, runs = null, events = null, comments = null, digest = false, self = null, everyHours = 6 } = {}) {
   if (digest) return { run: true, why: 'the digest is due' };
   if (dublinHour(now) % everyHours === 0) return { run: true, why: `the ${everyHours}-hourly sweep` };
   if (!prevStart || !Array.isArray(items) || !Array.isArray(runs)) return { run: true, why: 'what changed since the last sweep could not be read' };
@@ -1733,7 +1794,8 @@ function sweepNeeded({ now = new Date(), prevStart = null, prevConclusion = null
   const since = Date.parse(prevStart);
   if (!Number.isFinite(since)) return { run: true, why: 'the last sweep\'s start could not be read' };
   const labelsOf = (i) => (i.labels || []).map((l) => (typeof l === 'string' ? l : l && l.name));
-  const item = items.find((i) => !(Date.parse(i.updated_at) <= since) && !labelsOf(i).some((l) => SWEEP_IGNORE_LABELS.includes(l)));
+  const item = items.find((i) => !(Date.parse(i.updated_at) <= since) && !labelsOf(i).some((l) => SWEEP_IGNORE_LABELS.includes(l))
+    && !sweepOwnChange(i, since, events, comments));
   if (item) return { run: true, why: `#${item.number} changed since the last sweep` };
   // A scheduled loop's run (main-guard, merge, retro, the canary) is clockwork, whether GitHub's schedule started it or
   // the watcher dispatched it in place of a missed one (schedules.js): what it changes shows up as an issue or PR
@@ -1856,7 +1918,7 @@ function withRetrySync(fn, { netRetries = BACKOFF.netTries, random = Math.random
 }
 
 module.exports = {
-  sweepNeeded, SWEEP_IGNORE_LABELS, SWEEP_LOOPS,
+  sweepNeeded, sweepOwnChange, SWEEP_IGNORE_LABELS, SWEEP_LOOPS,
   withRetrySync, NET_ERR, netReason, scrubAuth, gitAuthEnv,
   retryableCall, withRetry, STALE_CI_CONCLUSIONS, updateConflict,
   digestStamp, ownerUnassign, OWNER_ASK_LABELS, CONSOLE_APP_BOT,
@@ -1867,5 +1929,5 @@ module.exports = {
   parseWaiveCommands, securityMarker, readSecurityMarker, uniqueFindingIds, inert, securityWaiverState,
   trustedStatuses, fixRoundFrom, FIX_ROUND_MARKER, fixRoundClaimWinner, claimRunLine, claimIsRun, runClaims, fromGateBot, roundCapPlan, roundCapFindings, QA_FIX_MARKER, QA_STUCK_MARKER, QA_LINE_REPLAN_MARKER, ownerChangesPlan, OWNER_CHANGES_MARKER, ROUND_CAP_MARKER, sourceLine, qaCoveredPrs, runnerLost, qaRetryAction, qaReportPlan, qaFence, qaOutputTail, qaSummaryFiles, qaSummaryBlocks, qaSummariesSection, releaseRetryAction, mergeVerdict, guardCommits, guardVerdict, guardPrNumber, revertTrailer, GUARD_MARKER, guardActiveFor,
   ladderEvidence, failingTestLines, patchSize, coderStop, evidenceBlock,
-  dublinHour, dublinDate, digestDue, decideFindings, applyRepro, carryOverRefusal, reviewRetryAction, ciRetryAction, modelNeverRan, parseLadderResume, MAX_NEVER_RAN, reviewRound, reviewedHead, roundKeepsPure, splitProposal, redactCredentials, a10ProposalOutcome, a10NothingPublished, A10_PUBLISHED_MARKER, templatePathFor, retargetPatch, declaredSpecTier, specApprovalDefaulted, isUsageLimited, execMessages, metricsRecord, metricsNotice, deniedTools, finalResult, nextRung, POLICY_RE, changedPaths, policyViolations, slicePolicyCheck, sliceConsoleReason, SLICE_CONSOLE_REASONS, sliceCheckResult, sliceCheckActions, SLICE_CHECK_BOTS, CODER_BOTS, fixRoundRefusal, supersededSlicePrs, closeSuperseded, parseManualChecks, owedNoteChecks, owedChecksFor, t3Verdict,
+  dublinHour, dublinDate, digestDue, decideFindings, applyRepro, carryOverRefusal, reviewRetryAction, ciRetryAction, modelNeverRan, parseLadderResume, MAX_NEVER_RAN, reviewRound, reviewedHead, roundKeepsPure, splitProposal, redactCredentials, a10ProposalOutcome, a10NothingPublished, A10_PUBLISHED_MARKER, templatePathFor, retargetPatch, declaredSpecTier, specApprovalDefaulted, specApprovalDefaultAsk, defaultPlanDecision, DEFAULT_PLAN_MARKER, isUsageLimited, execMessages, metricsRecord, metricsNotice, deniedTools, finalResult, nextRung, POLICY_RE, changedPaths, policyViolations, slicePolicyCheck, sliceConsoleReason, SLICE_CONSOLE_REASONS, sliceCheckResult, sliceCheckActions, SLICE_CHECK_BOTS, CODER_BOTS, fixRoundRefusal, supersededSlicePrs, closeSuperseded, parseManualChecks, owedNoteChecks, owedChecksFor, t3Verdict,
 };
