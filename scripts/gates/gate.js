@@ -1240,7 +1240,9 @@ commands['template-render'] = async () => {
   const head = pr.head.sha;
   // #681: review.yml and security.yml skip the watcher's re-render branches, so this gate gives their verdicts too.
   // A failure fails both (it isn't the reviewed template code, and no model will review it): the PR goes red,
-  // never sits pending, and the next daily re-render supersedes it.
+  // never sits pending, and the next daily re-render supersedes it. One exception (`hold`, #1565): an exact render
+  // whose only merges not by the owner are verified green merges on green (lib.js templateMergeGreen) passes both
+  // and fails `template-render`, so it waits for his own approval of the head, at any tier (lib.js tierApprovalStatus).
   const render = G.renderBranch(pr, REPO);
   const reviews = async (state, why) => {
     if (!render) return;
@@ -1259,28 +1261,65 @@ commands['template-render'] = async () => {
     if (render) return fail('a re-render branch that does not change .agents/TEAM_SOURCE');
     console.log('not a template re-render'); return;
   }
-  const tget = async (url) => {   // a read: the team's retry policy (REQ-OPS-21), as every other gate call
-    const r = await G.withRetry(() => fetch(`${API}/${url}`, { headers: { authorization: `Bearer ${process.env.TEMPLATE_TOKEN}`, accept: 'application/vnd.github+json' } }), { method: 'GET', url });
+  // `token`: TEMPLATE_TOKEN (contents and pull requests), or TEMPLATE_STATUS_TOKEN for the one read it can't do.
+  const tget = async (url, token = process.env.TEMPLATE_TOKEN) => {   // a read: the team's retry policy (REQ-OPS-21), as every other gate call
+    const r = await G.withRetry(() => fetch(`${API}/${url}`, { headers: { authorization: `Bearer ${token}`, accept: 'application/vnd.github+json' } }), { method: 'GET', url });
     if (!r.ok) throw new Error(`template ${url}: ${r.status}`);
     return r;
   };
   const srcFile = await gh('GET', repo(`/contents/.agents/TEAM_SOURCE?ref=${head}`));
   const src = Buffer.from(srcFile.content, 'base64').toString().trim();
   if (!/^[0-9a-f]{40}$/.test(src)) return fail(`TEAM_SOURCE is "${src.slice(0, 20)}", not a template commit`);
-  // The owner merged that template commit, and it is on the template's main.
+  // That template commit is the merge of a template PR, and it is on the template's main. Who merged it is judged
+  // with the rest of the range below (#1565): the head is the first commit on the chain.
   const merged = (await (await tget(`repos/${TEMPLATE}/commits/${src}/pulls`)).json()).find((p) => p.merge_commit_sha === src && p.merged_at);
   if (!merged) return fail(`template ${src.slice(0, 7)} is not the merge of a template PR`);
-  const full = await (await tget(`repos/${TEMPLATE}/pulls/${merged.number}`)).json();
-  if (!full.merged_by || full.merged_by.login !== OWNER_LOGIN) return fail(`template #${merged.number} was merged by ${full.merged_by ? full.merged_by.login : 'nobody'}, not @${OWNER_LOGIN}`);
   const cmp = await (await tget(`repos/${TEMPLATE}/compare/${src}...main`)).json();
   if (!['ahead', 'identical'].includes(cmp.status)) return fail(`template ${src.slice(0, 7)} is not on the template's main`);
   // Forward only (A7 sec-1 on home-automation#11): a render of an OLDER owner-merged commit would roll back later
   // fixes under his approval. The new source must strictly descend from the base branch's TEAM_SOURCE.
   let baseSrc = null;
   try { baseSrc = Buffer.from((await gh('GET', repo(`/contents/.agents/TEAM_SOURCE?ref=${pr.base.sha}`))).content, 'base64').toString().trim(); } catch { baseSrc = null; }
-  const fwd = baseSrc && /^[0-9a-f]{40}$/.test(baseSrc) ? (await (await tget(`repos/${TEMPLATE}/compare/${baseSrc}...${src}`)).json()).status : null;
-  const dir = G.renderDirection(baseSrc, src, fwd);
+  // Read once, with no paging parameter (GitHub then returns up to 250 commits; per_page is capped at 100): its
+  // status is the direction, its commits are the range checked below.
+  let range = null;
+  if (baseSrc && /^[0-9a-f]{40}$/.test(baseSrc)) {
+    try { range = await (await tget(`repos/${TEMPLATE}/compare/${baseSrc}...${src}`)).json(); } catch (e) { return fail(`could not verify the template range: ${String(e.message).slice(0, 100)}`); }
+  }
+  const dir = G.renderDirection(baseSrc, src, range && range.status);
   if (!dir.ok) return fail(dir.why);
+  // #1565: every merge in the range, the head included, is one the owner merged (an App merge mid-range would
+  // otherwise ride on a later owner merge), or a verified green merge on green (A7 sec-1 on #1658): merged by the
+  // merge App, with the template's own `security` and `template-review` statuses green on that PR's head. Who
+  // merged is not enough: the template's main has no branch protection. One compare page, at most MAX_MERGES merges
+  // read, and one statuses read for each the merge App merged, so the calls stay bounded. A read error, a merge that
+  // is neither, or a range too long to check is red, never pending and never held: that code is not known to be
+  // reviewed. This runs before the template's render.js does. A range with verified merges on green gives no template
+  // approval but is no dead end (`held`): once the render is proved exact it waits for his own approval of the head.
+  const MAX_MERGES = 30;
+  let trust;
+  try {
+    const prs = {};
+    const walk = G.templateChain(range, baseSrc, src, MAX_MERGES + 1);
+    // templateRangeTrust refuses a chain over the cap before it looks at `prs`, so nothing is read for one.
+    for (const c of walk.chain.length > MAX_MERGES ? [] : walk.chain) {
+      const pr0 = (await (await tget(`repos/${TEMPLATE}/commits/${c}/pulls`)).json()).find((p) => p.merge_commit_sha === c && p.merged_at);
+      if (!pr0) { prs[c] = null; continue; }
+      const f = await (await tget(`repos/${TEMPLATE}/pulls/${pr0.number}`)).json();
+      prs[c] = { number: f.number, merged_by: f.merged_by, merge_commit_sha: f.merge_commit_sha, head_sha: f.head && f.head.sha, statuses: null };
+      // Only a merge by the merge App can be verified, so only its head's statuses are read. GitHub lists the newest
+      // first: one page of 100 holds the latest of each context, and a context it lacks counts as not green.
+      if (f.merged_by && f.merged_by.login === G.MERGE_BOT && /^[0-9a-f]{40}$/.test(String(prs[c].head_sha))) {
+        if (!process.env.TEMPLATE_STATUS_TOKEN) throw new Error('no TEMPLATE_STATUS_TOKEN to read the template\'s statuses with');
+        prs[c].statuses = await (await tget(`repos/${TEMPLATE}/commits/${prs[c].head_sha}/statuses?per_page=100`, process.env.TEMPLATE_STATUS_TOKEN)).json();
+      }
+    }
+    trust = G.templateRangeTrust({ baseSrc, src, compare: range, prs, owner: OWNER_LOGIN, maxMerges: MAX_MERGES });
+  } catch (e) {
+    trust = { ok: false, why: `could not verify the template range: ${String(e.message).slice(0, 100)}` };
+  }
+  if (!trust.ok) return fail(trust.why);
+  const hold = trust.held ? trust.why : null;
   // Render that commit for this project, from a copy of the base branch (this checkout).
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tplr-'));
   let m;
@@ -1311,6 +1350,21 @@ commands['template-render'] = async () => {
     }
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
   if (!m.ok) return fail(m.why);
+  if (hold) {
+    // Exact, on the template's main and forward, and every merge that isn't his is a verified green merge on green:
+    // the template's reviews passed these bytes, so the reviews pass here. No template approval: this failed status
+    // makes the head wait for his own approval whatever the tier (lib.js tierApprovalStatus, judged live by mergeVerdict).
+    await setStatus(head, 'template-render', 'failure', `Exact render, approval held: ${hold}`);
+    await reviews('success', `exact render of template #${merged.number}, waiting for @${OWNER_LOGIN}'s own approval`);
+    // tier-approval.yml may have judged this head before the status above existed ("no human approval needed" at
+    // Tier 0/1): put the visible status right. The merge never depended on it, and the merge sweep refreshes it too.
+    try {
+      const own = G.ownerApproval(await all(repo(`/pulls/${args.pr}/reviews`)), head, OWNER_LOGIN);
+      if (!own.approved) await setStatus(head, 'tier-approval', 'pending', `Held template render: waiting for @${OWNER_LOGIN} to approve ${head.slice(0, 7)}, whatever the tier`);
+    } catch (e) { console.log(`#${args.pr}: tier-approval not refreshed here (${String(e.message).slice(0, 80)})`); }
+    console.log(`#${args.pr}: exact render of template ${src.slice(0, 7)}, approval held: ${hold}`);
+    return;
+  }
   await setStatus(head, 'template-render', 'success', `Exact render of template ${src.slice(0, 7)} (#${merged.number}, by @${OWNER_LOGIN}) onto main ${pr.base.sha.slice(0, 7)}`);
   await reviews('success', `exact render of template #${merged.number}`);
   console.log(`#${args.pr}: exact render of template ${src.slice(0, 7)} (#${merged.number})`);
