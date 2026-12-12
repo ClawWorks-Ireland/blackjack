@@ -70,7 +70,7 @@ jobs:
           ' > w.out
           cat w.out >> "$GITHUB_OUTPUT"
           # Frugality (spec §1.1): a scheduled or dispatched sweep runs the model only if something changed since the last
-          # one, or the digest or the 6-hourly sweep is due (gate.js sweep-check; lib.js sweepNeeded, tested). Events and
+          # one, or the digest or the daily clock sweep (20:00 Dublin, #1616) is due (gate.js sweep-check; lib.js sweepNeeded, tested). Events and
           # forced dispatches always run. If the check itself fails, the model runs: it never skips blind.
           if SC=$(node scripts/gates/gate.js sweep-check --digest "$(sed -n 's/^digest=//p' w.out)"); then
             printf '%s\n' "$SC" >> "$GITHUB_OUTPUT"

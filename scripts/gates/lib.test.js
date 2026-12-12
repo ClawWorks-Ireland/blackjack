@@ -1027,6 +1027,177 @@ test('REQ-OPS-15: template-approved renders only move forward (A7 sec-1 on home-
   assert.equal(G.renderDirection('unverified', b, null).ok, false, 'unverified base');
 });
 
+// #1565: the template-render command's body, for the source checks below.
+const templateRenderBody = () => {
+  const gate = fs.readFileSync(path.join(__dirname, 'gate.js'), 'utf8');
+  const at = gate.indexOf("commands['template-render']");
+  return gate.slice(at, gate.indexOf('\n};\n', at));
+};
+
+test('#1565: every merge in the rendered template range is checked, not just its head (A7 sec-1 on #1555)', () => {
+  const sha = (ch) => ch.repeat(40);
+  const base = sha('0'), m1 = sha('1'), m2 = sha('2'), m3 = sha('3'), side = sha('a');
+  const owner = 'delmarolivier';
+  // a forged author and committer: never read
+  const commit = (s, ...parents) => ({ sha: s, parents: parents.map((p) => ({ sha: p })), commit: { author: { name: owner }, committer: { name: owner } } });
+  // m2 merges a PR whose branch commit `side` is off the first-parent chain
+  const commits = [commit(side, base), commit(m1, base), commit(m2, m1, side), commit(m3, m2)];
+  const compare = { total_commits: commits.length, commits };
+  const pr = (n, s, by) => ({ number: n, merge_commit_sha: s, merged_by: { login: by } });
+  const prs = { [m1]: pr(11, m1, owner), [m2]: pr(12, m2, owner), [m3]: pr(13, m3, owner) };
+  const run = (over = {}) => G.templateRangeTrust({ baseSrc: base, src: m3, compare, prs, owner, maxMerges: 30, ...over });
+  const ok = run();
+  assert.equal(ok.ok, true, 'three owner merges pass; the side branch commit is never checked');
+  assert.equal(ok.held, false);
+  assert.equal(ok.merges, 3);
+  // a merge-App merge mid-chain whose statuses weren't read fails outright, though the head is the owner's
+  const appMid = run({ prs: { ...prs, [m2]: { ...pr(12, m2, G.MERGE_BOT), head_sha: sha('b'), statuses: null } } });
+  assert.equal(appMid.ok, false);
+  assert.ok(!appMid.held, 'not held');
+  assert.match(appMid.why, /#12/);
+  assert.equal(run({ prs: { ...prs, [m1]: null } }).ok, false, 'a commit with no PR');
+  assert.equal(run({ prs: { ...prs, [m3]: undefined } }).ok, false, 'a commit missing from prs');
+  assert.equal(run({ prs: { ...prs, [m1]: pr(11, side, owner) } }).ok, false, 'a PR whose merge commit is not the commit');
+  assert.equal(run({ prs: { ...prs, [m1]: { number: 11, merge_commit_sha: m1, merged_by: null } } }).ok, false, 'no merged_by');
+  assert.equal(run({ compare: { total_commits: 300, commits } }).ok, false, 'a truncated compare');
+  assert.equal(run({ compare: { commits } }).ok, false, 'no total_commits');
+  assert.equal(run({ baseSrc: sha('9') }).ok, false, 'a base off the first-parent chain');
+  assert.equal(run({ compare: { total_commits: 3, commits: [commit(m1, sha('8')), commit(m2, m1, side), commit(m3, m2)] } }).ok, false, 'the chain leaves the compare before the base');
+  assert.equal(run({ maxMerges: 2 }).ok, false, 'a chain longer than maxMerges');
+  assert.deepEqual(G.templateChain(compare, base, m3, 30), { chain: [m3, m2, m1], reached: true, missing: null });
+  // the gate: checked before the success status, a read error or failed check is red, the compare read once
+  const body = templateRenderBody();
+  const call = body.indexOf('G.templateRangeTrust(');
+  assert.ok(call > 0 && call < body.indexOf("setStatus(head, 'template-render', 'success'"), 'checked before the success status');
+  assert.match(body, /\} catch \(e\) \{\n\s*trust = \{ ok: false, why: [^\n]*\n\s*\}\n\s*if \(!trust\.ok\) return fail\(trust\.why\);/, 'a read error or a failed check reaches fail(');
+  assert.equal(body.split('compare/${baseSrc}...${src}').length - 1, 1, 'one read of the range compare');
+  assert.doesNotMatch(body, /compare\/[^`\n]*per_page/);
+  assert.match(body, /try \{ range = await \(await tget\(`repos\/\$\{TEMPLATE\}\/compare\/\$\{baseSrc\}\.\.\.\$\{src\}`\)\)\.json\(\); \} catch \(e\) \{ return fail\(/, 'a failed compare read fails the check');
+  assert.match(body, /G\.renderDirection\(baseSrc, src, range && range\.status\)/, 'the direction comes from the same response');
+});
+
+test('#1565 (A7 sec-1 on #1658): a merge not by the owner counts only as a verified green merge on green', () => {
+  assert.equal(G.MERGE_BOT, 'clawworks-release-manager[bot]');
+  assert.deepEqual(G.TEMPLATE_GREEN_STATUSES, ['security', 'template-review']);
+  const sha = (ch) => ch.repeat(40);
+  const base = sha('0'), m1 = sha('1'), m2 = sha('2'), ph = sha('c');
+  const owner = 'delmarolivier';
+  const commit = (s, ...parents) => ({ sha: s, parents: parents.map((p) => ({ sha: p })) });
+  const commits = [commit(m1, base), commit(m2, m1)];
+  const compare = { total_commits: 2, commits };
+  const green = [status('security', 'success'), status('template-review', 'success')];
+  const app = (s, over = {}) => ({ number: 1700, merge_commit_sha: s, merged_by: { login: G.MERGE_BOT }, head_sha: ph, statuses: green, ...over });
+  const own = (n, s) => ({ number: n, merge_commit_sha: s, merged_by: { login: owner } });
+  const run = (p1, p2 = own(1701, m2), over = {}) => G.templateRangeTrust({ baseSrc: base, src: m2, compare, prs: { [m1]: p1, [m2]: p2 }, owner, maxMerges: 30, ...over });
+  // held: mid-range and at the head
+  for (const [why, r] of [['mid-range', run(app(m1))], ['at the head', run(own(1699, m1), app(m2))]]) {
+    assert.equal(r.ok, true, why);
+    assert.equal(r.held, true, why);
+    assert.deepEqual(r.green, [1700], why);
+  }
+  // each fails outright, not held, naming #1700
+  const t = (s, h) => status('template-review', s, GA, h);
+  const fails = [
+    ['a collaborator, green', app(m1, { merged_by: { login: 'someone' } })],
+    ['a collaborator, not green', app(m1, { merged_by: { login: 'someone' }, statuses: [] })],
+    ['another App', app(m1, { merged_by: { login: 'clawworks-merge[bot]' } })],
+    ['nobody', app(m1, { merged_by: null })],
+    ['statuses not read', app(m1, { statuses: null })],
+    ['head_sha not a SHA', app(m1, { head_sha: 'main' })],
+    ['empty statuses', app(m1, { statuses: [] })],
+    ['no security', app(m1, { statuses: [status('template-review', 'success')] })],
+    ['no template-review', app(m1, { statuses: [status('security', 'success')] })],
+    ['security failed', app(m1, { statuses: [status('security', 'failure'), status('template-review', 'success')] })],
+    ['security errored', app(m1, { statuses: [status('security', 'error'), status('template-review', 'success')] })],
+    ['template-review failed', app(m1, { statuses: [status('security', 'success'), t('failure')] })],
+    ['template-review pending', app(m1, { statuses: [status('security', 'success'), t('pending')] })],
+    ['green from another poster', app(m1, { statuses: [status('security', 'success', { login: 'clawworks-console[bot]' }), status('template-review', 'success')] })],
+    ['a failure newer than the success', app(m1, { statuses: [...green, t('failure', '2026-11-15T10:00:00Z')] })],
+  ];
+  for (const [why, p] of fails) {
+    const r = run(p);
+    assert.equal(r.ok, false, why);
+    assert.ok(!r.held, why + ': not held');
+    assert.match(r.why, /#1700/, why);
+  }
+  assert.equal(run(app(m1, { statuses: [t('failure'), status('security', 'success'), t('success', '2026-11-15T10:00:00Z')] })).held, true, 'an older failure, then a newer success');
+  // the range rules still fail, green App merges or not
+  assert.equal(run(app(m1), app(m2), { compare: { total_commits: 300, commits } }).ok, false, 'truncated');
+  assert.equal(run(app(m1), app(m2), { maxMerges: 1 }).ok, false, 'over the cap');
+  assert.equal(run(null, app(m2)).ok, false, 'no PR');
+  assert.equal(run(app(m1), app(m2), { baseSrc: sha('9') }).ok, false, 'base off the chain');
+  assert.equal(run(app(m2), app(m2)).ok, false, 'wrong merge commit');
+  // direct
+  assert.equal(G.templateMergeGreen(app(m1)).ok, true);
+  assert.equal(G.templateMergeGreen(null).ok, false);
+  assert.equal(G.templateMergeGreen(own(1, m1)).ok, false, 'the owner is not the merge App');
+  // the gate: one statuses read, only for a merge-App merge, with the second token, inside the try that fails
+  const body = templateRenderBody();
+  assert.equal(body.split('/statuses?per_page=100').length - 1, 1, 'one statuses read');
+  assert.match(body, /if \(f\.merged_by && f\.merged_by\.login === G\.MERGE_BOT && [^\n]*\{\n\s*if \(!process\.env\.TEMPLATE_STATUS_TOKEN\) throw new Error\([^\n]*\n\s*prs\[c\]\.statuses = await \(await tget\(`[^`]*\/statuses\?per_page=100`, process\.env\.TEMPLATE_STATUS_TOKEN\)\)/);
+  assert.match(body, /for \(const c of walk\.chain\.length > MAX_MERGES \? \[\] : walk\.chain\) \{/);
+  const tryAt = body.indexOf('let trust;\n  try {'), readAt = body.indexOf('/statuses?per_page=100'), catchAt = body.indexOf('} catch (e) {\n    trust = { ok: false');
+  assert.ok(tryAt > 0 && tryAt < readAt && readAt < catchAt, 'the statuses read is inside the try whose catch fails');
+  assert.ok(body.indexOf('if (!trust.ok) return fail(trust.why)') < body.indexOf('scripts/team/render.js'), 'refused before render.js runs');
+  assert.doesNotMatch(body, /ownerReview/);
+  assert.doesNotMatch(body, /full\.merged_by/);
+  assert.match(body, /\n\s*const hold = trust\.held \? trust\.why : null;\n/);
+  // the workflow: a second token from A9, statuses:read only, not fatal
+  const wf = fs.readFileSync(path.join(__dirname, '../../.github/workflows/template-render.yml'), 'utf8');
+  const step = wf.slice(wf.indexOf('- id: tplst'), wf.indexOf('- env:', wf.indexOf('- id: tplst')));
+  assert.match(step, /continue-on-error: true/);
+  assert.match(step, /app-id: \$\{\{ secrets\.A9_APP_ID \}\}/);
+  assert.match(step, /private-key: \$\{\{ secrets\.A9_APP_KEY \}\}/);
+  assert.deepEqual(step.match(/permission-[a-z-]+: \w+/g), ['permission-statuses: read'], 'statuses:read only');
+  assert.match(wf, /TEMPLATE_STATUS_TOKEN: \$\{\{ steps\.tplst\.outputs\.token \}\}/);
+});
+
+test('#1565 (A7 sec-1 on #1658): a held render waits for the owner\'s own approval at every tier', () => {
+  const head = 'e'.repeat(40);
+  const approve = review(H, 'APPROVED', head, '2026-11-14T10:00:00Z');
+  const heldStatuses = (reviewState = 'success') => [status('template-render', 'failure'), status('ai-review', reviewState), status('security', reviewState),
+    status('tier-approval', 'success'), status('tier2-cooling', 'success')];
+  const verdict = (tier, level, reviews, reviewState) => G.mergeVerdict(readyPr({ tier, level, coolingHours: 0, reviews, statuses: heldStatuses(reviewState) }));
+  for (const [tier, level] of [[1, 4], [0, 4], [0, 1], [1, 1], [2, 4]]) {
+    const at = `Tier ${tier} L${level}`;
+    const waits = verdict(tier, level, []);
+    assert.equal(waits.ok, false, at + ': no approval, no merge');
+    assert.ok(waits.reasons.some((r) => r.includes(`waiting for @${H.login} to approve`)), at + ': ' + waits.reasons.join('; '));
+    assert.ok(!waits.reasons.some((r) => /ai-review|security/.test(r)), at + ': nothing his approval cannot clear');
+    const ok = verdict(tier, level, [approve]);
+    assert.deepEqual(ok.reasons, [], at);
+    assert.equal(ok.ok, true, at + ': his approval of the head merges it');
+    assert.equal(verdict(tier, level, [review(H, 'APPROVED', 'd'.repeat(40), '2026-11-14T10:00:00Z')]).ok, false, at + ': an older head');
+    assert.equal(verdict(tier, level, [review(BOT, 'APPROVED', head, '2026-11-14T10:00:00Z')]).ok, false, at + ': a bot');
+    assert.equal(verdict(tier, level, [approve], 'failure').ok, false, at + ': reviews failed');
+  }
+  const tas = (statuses, reviews = []) => G.tierApprovalStatus({ tier: 0, level: 4, reviews, headSha: head, statuses });
+  for (const s of ['failure', 'error']) {
+    const p = tas([status('template-render', s)]);
+    assert.equal(p.state, 'pending', s);
+    assert.match(p.description, new RegExp(`waiting for @${H.login.replace(/[{}]/g, '\\$&')} to approve`));
+    assert.ok(p.description.length <= 140);
+    assert.equal(tas([status('template-render', s)], [approve]).state, 'success', s + ': approved');
+    assert.equal(G.tierApprovalStatus({ tier: 1, level: 4, reviews: [], headSha: head, statuses: [status('template-render', s)] }).state, 'pending');
+  }
+  assert.equal(tas([]).state, 'success', 'no template-render: unchanged');
+  assert.equal(tas([status('template-render', 'success')]).state, 'success', 'a green one: unchanged');
+  assert.equal(tas([status('template-render', 'failure', { login: 'clawworks-console[bot]' })]).state, 'success', 'not the gate bot: unchanged');
+  const plain = readyPr({ tier: 1, level: 4 });
+  plain.reviews = [];
+  assert.equal(G.mergeVerdict(plain).ok, true, 'an ordinary Tier 1 L4 PR with no reviews still merges');
+  // the gate's held path
+  const body = templateRenderBody();
+  const at = body.indexOf('if (hold) {');
+  assert.ok(at > body.indexOf('if (!m.ok) return fail(m.why);') && at < body.indexOf("setStatus(head, 'template-render', 'success'"), 'after the exact-render check, before the success status');
+  const block = body.slice(at, body.indexOf('\n    return;\n  }\n', at));
+  assert.match(block, /await setStatus\(head, 'template-render', 'failure'/);
+  assert.match(block, /await reviews\('success'/);
+  assert.match(block, /if \(!own\.approved\) await setStatus\(head, 'tier-approval', 'pending', `[^`]*waiting for @\$\{OWNER_LOGIN\} to approve/);
+  assert.doesNotMatch(block, /'tier-approval', 'success'/);
+  assert.doesNotMatch(block, /reviews\('failure'/);
+});
+
 test('REQ-FLOW-10: metrics record the advisor a run had', () => {
   const exec = JSON.stringify([{ type: 'result', subtype: 'success' }]);
   assert.equal(G.metricsRecord(exec, { role: 'implement', args: 'sonnet --advisor opus' }).advisor, 'opus');
@@ -1897,10 +2068,11 @@ test('sweepNeeded: a scheduled sweep runs the model only when something changed 
     { id: 4, path: '.github/workflows/main-guard.yml', event: 'workflow_dispatch' }, { id: 5, path: '.github/workflows/merge.yml', event: 'workflow_dispatch' }, { id: 6, path: '.github/workflows/retro.yml', event: 'schedule' }])
     assert.equal(G.sweepNeeded({ ...quiet, runs: [{ ...r, created_at: '2026-12-01T09:50:00Z', updated_at: '2026-12-01T09:51:00Z' }] }).run, false, `${r.path} (${r.event}) doesn't count`);
   assert.equal(G.sweepNeeded({ ...quiet, items: [{ number: 7, updated_at: '2026-12-01T09:10:00Z', labels: [] }] }).run, false, 'before the last sweep');
-  // always runs: the digest, the 6-hourly sweep, and whenever it can't tell
+  // always runs: the digest, the clock sweep, and whenever it can't tell
   assert.equal(G.sweepNeeded({ ...quiet, digest: true }).run, true);
-  for (const h of [0, 6, 12, 18]) assert.equal(G.sweepNeeded({ ...quiet, now: at(h) }).run, true, `${h}:00 Dublin`);
-  assert.equal(G.sweepNeeded({ ...quiet, now: new Date('2026-07-01T05:20:00Z') }).run, true, '06:20 Dublin in summer (UTC+1)');
+  assert.equal(G.sweepNeeded({ ...quiet, now: at(20), prevStart: '2026-12-01T19:20:00Z' }).run, true, '20:00 Dublin');
+  assert.equal(G.sweepNeeded({ ...quiet, now: new Date('2026-07-01T19:20:00Z'), prevStart: '2026-07-01T18:20:00Z' }).run, true, '20:20 Dublin in summer (UTC+1)');
+  assert.equal(G.sweepNeeded({ ...quiet, now: new Date('2026-07-01T20:20:00Z'), prevStart: '2026-07-01T19:20:00Z' }).run, false, '21:20 Dublin in summer: 20:00 was the last sweep');
   assert.equal(G.sweepNeeded({ ...quiet, prevStart: null }).run, true);
   assert.equal(G.sweepNeeded({ ...quiet, items: null }).run, true, 'unread items');
   assert.equal(G.sweepNeeded({ ...quiet, runs: null }).run, true, 'unread runs');
@@ -1935,8 +2107,39 @@ test('sweepNeeded: the last sweep\'s own edits don\'t make the next one run the 
   assert.equal(G.sweepNeeded({ ...own, events: [{ ...ev[0], created_at: '2026-12-01T09:00:00Z' }], comments: [] }).run, true, 'its act before the last sweep');
   // a run its action started is still a change
   assert.equal(G.sweepNeeded({ ...own, runs: [{ id: 1, name: 'implement', path: '.github/workflows/implement.yml', event: 'workflow_dispatch', created_at: '2026-12-01T09:27:00Z', updated_at: '2026-12-01T09:59:00Z' }] }).run, true, 'the implement run it dispatched');
-  // the 6-hourly sweep still runs, for what it left for later
-  assert.equal(G.sweepNeeded({ ...own, now: new Date('2026-12-01T12:20:00Z') }).run, true, '12:00 Dublin');
+  // the clock sweep still runs, for what it left for later
+  assert.equal(G.sweepNeeded({ ...own, now: new Date('2026-12-01T20:20:00Z') }).run, true, '20:00 Dublin');
+});
+
+test('sweepNeeded: the clock sweep runs once a day besides the digest, and a dropped schedule is made up (#1616)', () => {
+  // The incident: the orchestrator was 77-95% of four projects' cost in the week to 2026-12-11 with almost nothing else
+  // running; the model ran at 00, 06, 12 and 18 Dublin and for the digest whatever happened: 5 runs a day as a floor.
+  const idle = { prevConclusion: 'success', items: [], runs: [], self: 900 };
+  const day = (h) => new Date(Date.UTC(2026, 11, 1, h, 20));   // winter: Dublin = UTC
+  let modelRuns = 0, prev = '2026-11-30T23:20:00Z';
+  for (let h = 0; h < 24; h++) {
+    const r = G.sweepNeeded({ ...idle, now: day(h), prevStart: prev, digest: h === 8 });
+    if (r.run) modelRuns++;
+    prev = day(h).toISOString();
+  }
+  assert.equal(modelRuns, 2, 'an idle day: the digest and the 20:00 clock sweep only');
+  for (const h of [0, 6, 12, 18]) assert.equal(G.sweepNeeded({ ...idle, now: day(h), prevStart: day(h - 1 < 0 ? 0 : h - 1).toISOString() }).run, false, `${h}:00 Dublin is no longer a clock sweep`);
+  // GitHub dropped the 20:xx run: the 21:xx one makes up for it, once
+  assert.equal(G.sweepNeeded({ ...idle, now: day(21), prevStart: day(19).toISOString() }).run, true, 'the 20:00 schedule dropped');
+  assert.equal(G.sweepNeeded({ ...idle, now: day(22), prevStart: day(21).toISOString() }).run, false, 'made up already');
+  // a sweep in the 20:00 hour that the watcher re-dispatched doesn't run the clock again
+  assert.equal(G.sweepNeeded({ ...idle, now: new Date(Date.UTC(2026, 11, 1, 20, 50)), prevStart: day(20).toISOString() }).run, false, 'a second sweep at 20:50');
+  // more than a day without a sweep always passes one
+  assert.equal(G.sweepNeeded({ ...idle, now: day(10), prevStart: '2026-11-28T10:20:00Z' }).run, true, 'three days without a sweep');
+  assert.deepEqual(G.CLOCK_SWEEP_HOURS, [20]);
+  // the workflow and the orchestrator's definition say the same
+  const fs = require('fs'), path = require('path');
+  const wf = fs.readFileSync(path.join(__dirname, '../../.github/workflows/orchestrator.yml'), 'utf8');
+  const def = fs.readFileSync(path.join(__dirname, '../../.claude/agents/orchestrator.md'), 'utf8');
+  for (const [name, text] of [['orchestrator.yml', wf], ['orchestrator.md', def]]) {
+    assert.doesNotMatch(text, /6-hourly/, `${name} no longer promises a 6-hourly sweep`);
+    assert.match(text, /20:00 Dublin/, `${name} names the clock sweep`);
+  }
 });
 
 test('sweep-check reads who changed what, and leaves it unread when a page may not reach back (#1540)', () => {
