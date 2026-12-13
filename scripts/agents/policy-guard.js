@@ -51,7 +51,8 @@ const RUN_PYTHON = /^python(?:3(?:\.\d+)?)?$/;
 const RUN_PY_OPTS = /^-[BEIsuq]+$/;   // no value and no code; c, i, m-glued, W, X and the rest refuse
 // `-m` only for modules that can't run code or a program given on the command line. Left out: timeit,
 // pdb, code, cProfile, trace, runpy, coverage (`coverage run -m timeit '…'`), pylint (`--init-hook=code`,
-// #516 review) and unittest (`-m unittest os.environ.copy` calls the name and prints what it returns).
+// #516 review). unittest (`-m unittest os.environ.copy` calls the name and prints what it returns) runs only in
+// the project-test shapes unittestRun checks (#1757).
 // Each kept module's options were checked for one that names code or a program to run (#1049 review):
 // pip's `config edit --editor 'sh -c …'` runs a shell string, so pip is held to PIP_SUBCOMMANDS, right
 // after `pip`, and an `--editor` word refuses anywhere; mypy's `--python-executable` runs the program
@@ -60,6 +61,61 @@ const RUN_PY_OPTS = /^-[BEIsuq]+$/;   // no value and no code; c, i, m-glued, W,
 // packages, ruff's `--config` is TOML, mypy's plugins come from its config file; black and venv have none.
 const RUN_MODULES = new Set(['pytest', 'pip', 'venv', 'mypy', 'ruff', 'black', 'flake8', 'isort']);
 const PIP_SUBCOMMANDS = new Set(['install', 'list', 'show', 'freeze', 'check']);   // none takes an editor or a program
+// unittest only in shapes that name project tests (template#1757: finance-insights' test_command,
+// `python3 -m unittest discover -s tests -t .`, was 47 of its implementer's 53 refusals a day). Its danger is a test
+// name: loadTestsFromName calls a callable it reaches and prints any other object it can't run (`os.environ.copy`,
+// `tests.test_x.os.environ`). So `discover` takes only project folders, and a name must be a project .py file or a
+// dotted name whose module part is one, then at most `Class` (a class that file defines) and `method`. Each option is
+// one argparse knows exactly, so no abbreviation or unknown flag is read as something else. `-I` refuses: without
+// the cwd on sys.path the name could import some other module.
+const UT_FLAGS = /^(?:-[vqfcb]+|--verbose|--quiet|--failfast|--catch|--buffer|--locals)$/;
+const UT_DIRS = new Set(['-s', '--start-directory', '-t', '--top-level-directory']);   // discover only
+const UT_PATTERNS = new Set(['-p', '--pattern']);   // discover only
+const IDENT = /^[A-Za-z_]\w*$/;
+/** An existing folder inside the project, or the project itself (not a symlink out). */
+function projectDir(d, cwd, root) {
+  if (!d || d.startsWith('-')) return false;
+  const abs = path.resolve(cwd, d);
+  if (abs !== root && !under(abs, root)) return false;
+  let rootReal = root; try { rootReal = fs.realpathSync(root); } catch { /* not on this machine */ }
+  let real; try { real = fs.realpathSync(abs); } catch { return false; }
+  if (![root, rootReal].some((r) => real === r || under(real, r))) return false;
+  try { return fs.statSync(real).isDirectory(); } catch { return false; }
+}
+/** A unittest name that can only load project tests (see UT_FLAGS above). */
+function unittestName(n, cwd, root) {
+  if (/\.py$/.test(n) && projectFile(n, cwd, root)) return true;   // a path: unittest imports that file as a module
+  const parts = n.split('.');
+  if (!parts.every((p) => IDENT.test(p))) return false;
+  for (let k = parts.length; k >= 1; k--) {   // the longest importable prefix, as loadTestsFromName tries them
+    const mod = parts.slice(0, k).join('/');
+    const file = [`${mod}.py`, `${mod}/__init__.py`].find((f) => projectFile(f, cwd, root));
+    if (!file) continue;
+    const attrs = parts.slice(k);
+    if (attrs.length > 2) return false;
+    if (!attrs.length) return true;
+    let src = ''; try { src = fs.readFileSync(path.resolve(cwd, file), 'utf8'); } catch { return false; }
+    return new RegExp(`^class\\s+${attrs[0]}\\s*[(:]`, 'm').test(src);
+  }
+  return false;
+}
+/** `python -m unittest …`'s arguments: discover over project folders, or project test names. */
+function unittestRun(args, cwd, root) {
+  const discover = args[0] === 'discover';
+  const pos = [];
+  for (let j = discover ? 1 : 0; j < args.length; j++) {
+    const a = args[j];
+    if (UT_FLAGS.test(a)) continue;
+    if (a === '--durations') { if (!/^\d+$/.test(args[++j] || '')) return false; continue; }
+    if (a === '-k' || (discover && UT_PATTERNS.has(a))) { const v = args[++j]; if (!v || v.startsWith('-')) return false; continue; }
+    if (discover && UT_DIRS.has(a)) { if (!projectDir(args[++j], cwd, root)) return false; continue; }
+    if (a.startsWith('-')) return false;
+    pos.push(a);
+  }
+  // discover's positionals are start, pattern and top: both folders must be the project's
+  if (discover) return pos.length <= 3 && [pos[0], pos[2]].every((d) => d === undefined || projectDir(d, cwd, root));
+  return pos.every((n) => unittestName(n, cwd, root));
+}
 // A long option or an unambiguous prefix of it (optparse and argparse accept `--edi`, `--python-exec`).
 const longOpt = (w, full, min) => { const o = w.split('=')[0]; return o.length >= min && full.startsWith(o); };
 const RUNS_PROGRAM = (w) => longOpt(w, '--editor', 4) || longOpt(w, '--python-executable', 10);
@@ -97,6 +153,7 @@ function plainRun(cmd, cwd, root) {
   while (rest[i] && RUN_PY_OPTS.test(rest[i])) i++;
   if (rest[i] === '-m') {
     const mod = rest[i + 1];
+    if (mod === 'unittest') return !rest.slice(0, i).some((o) => o.includes('I')) && unittestRun(rest.slice(i + 2), cwd, root);
     if (!RUN_MODULES.has(mod)) return false;
     return mod !== 'pip' || PIP_SUBCOMMANDS.has(rest[i + 2]);   // `pip config edit`, `pip --isolated config …`: refused
   }

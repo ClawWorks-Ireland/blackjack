@@ -178,3 +178,40 @@ test('a shell or Python running a project file, as the whole command, is not a r
       "function f { bash -c 'x'; }", "true && { eval 'x'; }"]) assert.equal(job(c), 2, c);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('python -m unittest runs project tests, never a name it would call or print (template#1757)', () => {
+  const fs = require('fs'); const os = require('os');
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pg-ut-')));
+  for (const d of ['tests', 'pkg', 'finance']) fs.mkdirSync(path.join(dir, d), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'tests/test_money.py'), 'import os\nimport unittest\n\nclass TestMoney(unittest.TestCase):\n    def test_add(self):\n        pass\n');
+  fs.writeFileSync(path.join(dir, 'pkg/__init__.py'), 'class TestPkg:\n    pass\n');
+  fs.symlinkSync('/etc', path.join(dir, 'out'));
+  // the implementer's hook (no GUARD_MODE) and Claude jobs' must agree
+  const at = (command, env = {}) => spawnSync('node', [guard], { input: JSON.stringify({ cwd: dir, tool_name: 'Bash', tool_input: { command } }), env: { ...process.env, CLAUDE_PROJECT_DIR: dir, HOME: '/home/gh-llm', ...env } }).status;
+  try {
+    // the incident's artefact first: finance-insights' test_command, refused 47 times in a day
+    for (const c of ['python3 -m unittest discover -s tests -t .', 'python3 -m unittest discover -s tests -t . 2>&1', 'python3 -m unittest',
+      'python3 -m unittest -v', 'python3 -m unittest discover', 'python3 -m unittest discover tests', "python3 -m unittest discover tests 'test_*.py' .",
+      "python3 -m unittest discover -v -s tests -p 'test_m*.py' -k add", 'python3 -m unittest discover --start-directory tests --top-level-directory .',
+      'python3 -m unittest tests.test_money', 'python3 -m unittest tests.test_money.TestMoney', 'python3 -m unittest tests.test_money.TestMoney.test_add',
+      'python3 -m unittest tests/test_money.py', 'python3 -m unittest -v tests.test_money -k add', 'python3 -B -m unittest -fb tests.test_money',
+      'python3 -m unittest --durations 5 tests.test_money', 'python3 -m unittest pkg', 'python3 -m unittest pkg.TestPkg', 'python3.12 -m unittest --locals pkg']) {
+      assert.equal(at(c), 0, c);
+      assert.equal(at(c, { GUARD_MODE: 'job' }), 0, `job: ${c}`);
+    }
+    for (const c of [
+      // a name that reaches a callable or object outside the project's tests
+      'python3 -m unittest os.environ.copy', 'python3 -m unittest tests.test_money.os.environ', 'python3 -m unittest tests.test_money.os.environ.copy',
+      'python3 -m unittest tests.test_money.TestMoney.test_add.x', 'python3 -m unittest tests.test_money.unittest', 'python3 -m unittest tests',
+      'python3 -m unittest finance', 'python3 -m unittest tests/missing.py', 'python3 -m unittest ../x.py', 'python3 -m unittest tests.test_money -k',
+      // discover's folders must be the project's: not a module name, /proc, a symlink out or outside
+      'python3 -m unittest discover -s os', 'python3 -m unittest discover -s /proc/self', 'python3 -m unittest discover -s out', 'python3 -m unittest discover -s ..',
+      'python3 -m unittest discover -t /tmp', 'python3 -m unittest discover tests x /tmp', 'python3 -m unittest discover a b c d', 'python3 -m unittest discover -s',
+      // only the options argparse knows exactly; -I takes the cwd off sys.path
+      'python3 -m unittest --start tests', 'python3 -m unittest -s tests', 'python3 -m unittest discover -stests', 'python3 -m unittest --durations x tests.test_money',
+      'python3 -I -m unittest tests.test_money', 'python3 -Is -m unittest', 'python3 -m unittest -x tests.test_money',
+      // anything around it
+      'python3 -m unittest discover -s tests | tail -5', 'python3 -m unittest discover -s tests > out.txt', 'python3 -m unittest discover -s tests; cat x',
+      'python3 -m unittest discover -s $HOME']) assert.equal(at(c), 2, c);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
