@@ -1,7 +1,8 @@
 # REQ-OPS-15 (team v2.16): a template re-render PR carries Delmar's template merge as its approval when it is
 # exactly the render of that template commit. This job proves it and posts the `template-render` status, which
 # tier-approval and the release manager count as his approval of the head. No model; reads the private template
-# with a contents:read token for the template only, minted from the risk classifier's App (installed org-wide).
+# with a contents:read token for the template only, minted from the risk classifier's App (installed org-wide), and
+# the template's commit statuses with a statuses:read token for the template only, from the release manager's App.
 name: template-render
 on:
   pull_request_target:
@@ -32,8 +33,23 @@ jobs:
           repositories: agent-team-template
           permission-contents: read
           permission-pull-requests: read
+      # #1565 (A7 sec-1 on #1658): a template merge that isn't Delmar's counts only when the template's own `security`
+      # and `template-review` statuses are green on that PR's head. The classifier's App has no statuses permission,
+      # so a second token, for the template only and statuses:read only, comes from the release manager's App (which
+      # has it, and whose key this repo already holds for merge.yml). The key goes to this step alone. Not fatal: a
+      # range of Delmar's own merges never uses it, and without it any other range fails closed (red).
+      - id: tplst
+        continue-on-error: true
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349   # v2.2.2, pinned
+        with:
+          app-id: ${{ secrets.A9_APP_ID }}
+          private-key: ${{ secrets.A9_APP_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: agent-team-template
+          permission-statuses: read
       - env:
           GITHUB_TOKEN: ${{ github.token }}
           TEMPLATE_TOKEN: ${{ steps.tpl.outputs.token }}
+          TEMPLATE_STATUS_TOKEN: ${{ steps.tplst.outputs.token }}
           PR: ${{ github.event.pull_request.number }}
         run: node scripts/gates/gate.js template-render --pr "$PR"

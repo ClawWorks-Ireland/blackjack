@@ -180,9 +180,16 @@ function tierApprovalStatus({ tier, level, reviews, headSha, statuses = [], qa =
         : `Waiting for the QA round on ${sha7} (${qa.script}) before approval` };
     }
   }
-  const need = requiredApprovals(tier, level);
+  // #1565 (A7 sec-1 on #1658): a head whose trusted `template-render` status is not success is a template render
+  // the gate could not approve from the template (held for the owner, or failed). Whatever the tier and the level, only
+  // the owner's own approval of this head passes it: at Tier 0/1 "no human approval needed" would otherwise merge a
+  // held render that no person and no model here reviewed. mergeVerdict judges this live, so the merge follows it.
+  const tr = trustedStatuses(statuses)['template-render'];
+  const held = Boolean(tr && tr.state !== 'success');
+  const need = held ? 1 : requiredApprovals(tier, level);
   if (need === 0) return { state: 'success', description: `Tier ${tier} at Level ${level}: no human approval needed` };
   const { approved } = ownerApproval(reviews, headSha);
+  if (held && !approved) return { state: 'pending', description: `Template render without the template approval (template-render ${tr.state}): waiting for @${OWNER} to approve ${headSha.slice(0, 7)}` };
   if (!approved && templateApproval(statuses).approved) return { state: 'success', description: `Tier ${tier}: exact render of a template commit @${OWNER} merged (template-render)` };
   return approved
     ? { state: 'success', description: `Tier ${tier}: approved by @${OWNER} on ${headSha.slice(0, 7)}` }
@@ -825,6 +832,8 @@ function deniedTools(denials, cwd) {
       // line break (a heredoc body's text is never read). #1228: 11 refusals of `Bash(gh issue)` for a planner whose
       // allowlist has gh issue view/list/comment/edit/create couldn't say whether the verb or a chain was refused.
       if (all[0] === 'gh' && /^[a-z][a-z-]{0,20}$/.test(all[1] || '') && /^[a-z][a-z-]{0,20}$/.test(all[2] || '')) words.push(all[2]);
+      // `python3 -m <module>`: the module too (#1757: 47 refusals of `Bash(python3 -m)` couldn't say it was unittest).
+      if (/^python(?:3(?:\.\d+)?)?$/.test(all[0]) && all[1] === '-m' && /^[a-z_][a-z0-9_]{0,30}$/.test(all[2] || '')) words.push(all[2]);
       if (/\||&&|;/.test(d.tool_input.command.split(/["'`\n]|\$\(/)[0])) words.push('+chain');
       key = `Bash(${words.join(' ')})`;
     } else if (['Read', 'Grep', 'Glob'].includes(tool) && d.tool_input
@@ -1323,6 +1332,90 @@ function renderDirection(baseSrc, src, compareStatus) {
 }
 
 /**
+ * #1565 (A7 sec-1 on #1555 round 4): the first-parent chain of template merges from `src` back to (not including)
+ * `baseSrc`, from one page of `compare/<baseSrc>...<src>`. Stops after `limit` commits. `reached` is true only when
+ * the walk ended at `baseSrc`. Pure; gate.js uses it to know which commits' PRs to read, templateRangeTrust to judge.
+ */
+function templateChain(compare, baseSrc, src, limit) {
+  const bySha = new Map(((compare && compare.commits) || []).map((c) => [c.sha, c]));
+  const chain = [];
+  let c = src;
+  while (c && c !== baseSrc && chain.length < limit) {
+    const commit = bySha.get(c);
+    if (!commit) return { chain, reached: false, missing: c };
+    chain.push(c);
+    c = commit.parents && commit.parents[0] ? commit.parents[0].sha : null;
+  }
+  return { chain, reached: c === baseSrc, missing: c === baseSrc ? null : c };
+}
+
+/**
+ * #1565 (A7 sec-1 on #1658): is a template PR that the owner did not merge a reviewed, green merge on green? Both
+ * must hold: its `merged_by` is the merge App (MERGE_BOT, the identity merge-green.yml merges with), and its head SHA
+ * carries the template's own `security` (A7) and `template-review` statuses, each the latest of its context from the
+ * gate bot (trustedStatuses) and success. Who merged says nothing about review: the template's main has no branch
+ * protection, so a collaborator, an API call or a stray use of the App's key can merge a red or unreviewed PR.
+ * `p`: { number, merged_by, head_sha, statuses }, with `statuses` the rows of GET /commits/<head_sha>/statuses, or
+ * anything but an array when they were not read. Pure. Returns { ok, why }.
+ * Known limit: a workflow in the template can post a status as the gate bot (templatechecks.js judges the workflow
+ * runs instead, but GitHub empties a run's PR list once the PR is merged). So this is never an approval: a render
+ * that needs it is held for the owner's own approval of the head, at every tier (tierApprovalStatus).
+ */
+const TEMPLATE_GREEN_STATUSES = ['security', 'template-review'];
+function templateMergeGreen(p, mergeBot = MERGE_BOT) {
+  const by = p && p.merged_by && p.merged_by.login;
+  if (by !== mergeBot) return { ok: false, why: `merged by ${by || 'nobody'}, not the merge App (${mergeBot})` };
+  if (!/^[0-9a-f]{40}$/.test(String(p.head_sha || '')) || !Array.isArray(p.statuses)) return { ok: false, why: 'the statuses of its head were not read' };
+  const st = trustedStatuses(p.statuses.filter(Boolean));
+  for (const ctx of TEMPLATE_GREEN_STATUSES) {
+    const s = st[ctx];
+    if (!s || s.state !== 'success') return { ok: false, why: `its head ${p.head_sha.slice(0, 7)} has ${s ? `a "${ctx}" status that is ${s.state}` : `no trusted "${ctx}" status`}` };
+  }
+  return { ok: true, why: `merged on green by ${mergeBot}` };
+}
+
+/**
+ * #1565: REQ-OPS-15 checked only the rendered head's merger, so once the merge App can merge (#1409) an App merge
+ * mid-range would reach every project on the approval of a later commit Delmar merged. Every merge on the
+ * first-parent chain from the base's TEAM_SOURCE to `src` must be a PR the owner merged, or a verified green merge
+ * on green (templateMergeGreen; A7 sec-1 on #1658). Only `merged_by` from pulls/N counts: a commit's author or
+ * committer is never read (they can be set to anything). A merged PR's own branch commits are off the chain and its
+ * merge commit stands for them. `prs`: sha -> { number, merged_by, merge_commit_sha, head_sha, statuses } or null.
+ * Returns { ok, why }:
+ *  - ok and not `held`: every merge is the owner's, so an exact render carries his template approval;
+ *  - ok and `held`: every merge that isn't his is a verified green merge on green (`green`: their PR numbers). The
+ *    code passed the template's reviews but he approved none of it: gate.js passes an exact render's reviews, fails
+ *    template-render, and the head waits for his own approval at any tier;
+ *  - not ok: the range is not known to be reviewed template code, and the gate fails it outright. That is a merge by
+ *    anyone else, a merge-App merge whose head lacks a green status (or whose statuses were not read), a commit with
+ *    no PR, a base off the chain, a truncated compare (one page, no pagination) or more than `maxMerges` merges.
+ */
+function templateRangeTrust({ baseSrc, src, compare, prs, owner, maxMerges = 30, mergeBot = MERGE_BOT }) {
+  const commits = (compare && compare.commits) || [];
+  if (typeof (compare && compare.total_commits) !== 'number' || commits.length < compare.total_commits) {
+    return { ok: false, why: `the template range ${String(baseSrc).slice(0, 7)}...${String(src).slice(0, 7)} is too long to check on one page` };
+  }
+  const walk = templateChain(compare, baseSrc, src, maxMerges + 1);
+  if (walk.chain.length > maxMerges) return { ok: false, why: `more than ${maxMerges} template merges since the base's ${String(baseSrc).slice(0, 7)}: too many to check` };
+  if (!walk.reached) return { ok: false, why: `the base's template ${String(baseSrc).slice(0, 7)} is not on the first-parent chain of ${String(src).slice(0, 7)}` };
+  const green = [];
+  for (const c of walk.chain) {
+    const p = (prs || {})[c];
+    if (!p) return { ok: false, why: `template ${c.slice(0, 7)}, in the rendered range, is not the merge of a template PR` };
+    if (p.merge_commit_sha !== c) return { ok: false, why: `template #${p.number}'s merge commit is not ${c.slice(0, 7)}` };
+    if (p.merged_by && p.merged_by.login === owner) continue;
+    const g = templateMergeGreen(p, mergeBot);
+    if (!g.ok) return { ok: false, why: `template #${p.number} (${c.slice(0, 7)}), in the rendered range, is not @${owner}'s merge or a verified merge on green: ${g.why}` };
+    green.push(p.number);
+  }
+  if (green.length) {
+    return { ok: true, held: true, merges: walk.chain.length, green,
+      why: `template #${green[0]}${green.length > 1 ? ` and ${green.length - 1} more` : ''} merged on green, not by @${owner}` };
+  }
+  return { ok: true, held: false, why: `${walk.chain.length} template merge(s) since the base, all by @${owner}`, merges: walk.chain.length };
+}
+
+/**
  * May an owner's security waiver carry across a pure branch update? Only when main changed none of the files the PR
  * changes (home-automation#5), so the waived code sits in the same surroundings he looked at. `prPaths`: the PR's
  * changed paths at the waived head; `mainPaths`: what main changed since. Returns { ok, why }.
@@ -1748,7 +1841,7 @@ function digestDue(now = new Date(), lastStamp = null) {
  *  - no workflow run started or finished, apart from this workflow and the scheduled loops (LOOPS). A finished check is
  *    a change the sweep acts on: it is how it sees a green PR. A project's own scheduled workflow (a nightly test, say)
  *    counts too: its failure is real news (#785 rev-4);
- * and it isn't the digest's run, nor a 6-hourly sweep (00, 06, 12, 18 Dublin), which always runs, for anything that
+ * and it isn't the digest's run, nor the clock sweep (20:00 Dublin, CLOCK_SWEEP_HOURS, #1616), which always runs, for anything that
  * changes with time alone (an ask's default, an aged item). Anything unread counts as a change: it never skips blind.
  * prevStart: ISO start of the previous sweep (scheduled or dispatched), or null. prevConclusion: the conclusion of that
  * run's `sweep` job (null while it runs). items: issues and PRs updated since then ({ number, updated_at, labels });
@@ -1766,7 +1859,7 @@ const SWEEP_LOOPS = /(^|\/)(main-guard|merge|retro|pool-canary)\.yml$/;   // the
  * not news to it. Anyone else's change on the same item still counts, and so does an update nothing attributes (a
  * push, a body edit): only an item whose attributed changes since `since` are all the orchestrator App's, the latest
  * of them at its updated_at, is its own. A run its action started (implement, a review) is still a change below.
- * What it leaves for a later sweep with no other change waits for the 6-hourly one (orchestrator.md).
+ * What it leaves for a later sweep with no other change waits for the clock sweep or the digest (orchestrator.md).
  * events: the repo's issue events since the last sweep ({ event, actor, created_at, issue: { number } }); comments:
  * issue comments updated since then ({ user, created_at, updated_at, issue_url }). Either unread (null): never its own.
  */
@@ -1784,19 +1877,53 @@ function sweepOwnChange(item, since, events, comments, bot = ORCH_BOT) {
   // updated_at lands within a second or two of the change that set it; a later update is something unattributed.
   return updated <= Math.max(...acts.map((a) => Date.parse(a.at))) + 10000;
 }
-function sweepNeeded({ now = new Date(), prevStart = null, prevConclusion = null, items = null, runs = null, events = null, comments = null, digest = false, self = null, everyHours = 6 } = {}) {
-  if (digest) return { run: true, why: 'the digest is due' };
-  if (dublinHour(now) % everyHours === 0) return { run: true, why: `the ${everyHours}-hourly sweep` };
-  if (!prevStart || !Array.isArray(items) || !Array.isArray(runs)) return { run: true, why: 'what changed since the last sweep could not be read' };
+/**
+ * The clock sweep's hours (Dublin), when the model runs whatever changed (#1616). With the digest (08:00) they are the
+ * orchestrator's fixed floor of model runs a day. Until #1616 it was every 6 hours (00, 06, 12, 18): with the digest, 5
+ * model runs a day in a project where nothing happened, about $13 a week at 2026-11-28's $0.38 a sweep. That floor was
+ * most of the orchestrator's spend in four of the five projects in the week to 2026-12-11 (home-automation $9.62,
+ * property-search $12.09, finance-insights $14.23, blackjack $18.19), so the event and own-edit cuts (#1451, #1494,
+ * #1540) couldn't move their share. Nothing the clock sweep is for needs 6 hours: a stuck item is one with no event for
+ * 24 h, the watcher forces a sweep for one it finds (dispatchForced), an ask default arrives as a console comment (a
+ * change), and a failed or queued run is a run change. So one clock sweep, 12 hours from the digest's: 2 a day.
+ * It is due when a clock hour began after the last sweep started, not only in that hour: with one clock sweep a day, a
+ * scheduled run GitHub drops would otherwise leave the day with none, so the next sweep makes up for it.
+ */
+const CLOCK_SWEEP_HOURS = [20];
+/**
+ * sweep-check's reason, as a fixed word (#1807): sweepNeeded's rules, then gate.js's own (an event, a forced dispatch)
+ * and the workflow's (`failed`: the check itself failed, so the model ran). The orchestrator workflow emits only these
+ * as its `sweep-check` notice, and waste.js reads only these back (its SWEEP_KINDS, kept equal by a test).
+ */
+const SWEEP_KINDS = ['item', 'run', 'clock', 'unfinished', 'digest', 'unread', 'idle', 'event', 'force', 'failed'];
+function clockHourPassed(since, now, clockHours = CLOCK_SWEEP_HOURS) {
+  // Each hour's start since `since`, newest first (Dublin's offset is whole hours, so a UTC hour's start is a Dublin
+  // one). More than a day back always passes one.
+  const t = now.getTime();
+  if (!Number.isFinite(t) || !Number.isFinite(since)) return null;
+  for (let h = Math.floor(t / 3600e3) * 3600e3, n = 0; h > since; h -= 3600e3, n++) {
+    if (n >= 24) return clockHours[0];
+    if (clockHours.includes(dublinHour(new Date(h)))) return dublinHour(new Date(h));
+  }
+  return null;
+}
+function sweepNeeded({ now = new Date(), prevStart = null, prevConclusion = null, items = null, runs = null, events = null, comments = null, digest = false, self = null, clockHours = CLOCK_SWEEP_HOURS } = {}) {
+  // `kind` is a fixed word per rule (SWEEP_KINDS), never text from an item: the workflow emits it as a `sweep-check`
+  // notice, and waste.js sweepTriggers splits the `schedule` key by it, so a schedule-dominated share names the rule
+  // that let the model run (#1807, left out of #1795).
+  if (digest) return { run: true, kind: 'digest', why: 'the digest is due' };
+  if (!prevStart || !Array.isArray(items) || !Array.isArray(runs)) return { run: true, kind: 'unread', why: 'what changed since the last sweep could not be read' };
+  const clock = clockHourPassed(Date.parse(prevStart), now, clockHours);
+  if (clock !== null) return { run: true, kind: 'clock', why: `the clock sweep (${String(clock).padStart(2, '0')}:00 Dublin)` };
   // The idle rule assumes the last sweep did its work (#781 review): one that failed, timed out or was cancelled before
   // acting left that work undone, so this one runs the model whatever changed.
-  if (prevConclusion !== 'success') return { run: true, why: `the last sweep didn't finish (${prevConclusion || 'no result'})` };
+  if (prevConclusion !== 'success') return { run: true, kind: 'unfinished', why: `the last sweep didn't finish (${prevConclusion || 'no result'})` };
   const since = Date.parse(prevStart);
-  if (!Number.isFinite(since)) return { run: true, why: 'the last sweep\'s start could not be read' };
+  if (!Number.isFinite(since)) return { run: true, kind: 'unread', why: 'the last sweep\'s start could not be read' };
   const labelsOf = (i) => (i.labels || []).map((l) => (typeof l === 'string' ? l : l && l.name));
   const item = items.find((i) => !(Date.parse(i.updated_at) <= since) && !labelsOf(i).some((l) => SWEEP_IGNORE_LABELS.includes(l))
     && !sweepOwnChange(i, since, events, comments));
-  if (item) return { run: true, why: `#${item.number} changed since the last sweep` };
+  if (item) return { run: true, kind: 'item', why: `#${item.number} changed since the last sweep` };
   // A scheduled loop's run (main-guard, merge, retro, the canary) is clockwork, whether GitHub's schedule started it or
   // the watcher dispatched it in place of a missed one (schedules.js): what it changes shows up as an issue or PR
   // change above. Only those loops: any other run, a project's own scheduled workflow included (#785 rev-4), or one
@@ -1804,8 +1931,8 @@ function sweepNeeded({ now = new Date(), prevStart = null, prevConclusion = null
   const clockwork = (r) => ['schedule', 'workflow_dispatch'].includes(r.event) && SWEEP_LOOPS.test(String(r.path || ''));
   const run = runs.find((r) => String(r.id) !== String(self) && !/(^|\/)orchestrator\.yml$/.test(String(r.path || '')) && !clockwork(r)
     && !(Date.parse(r.created_at) <= since && Date.parse(r.updated_at) <= since));
-  if (run) return { run: true, why: `the ${run.name || 'workflow'} run ${run.id} changed since the last sweep` };
-  return { run: false, why: `nothing changed since the last sweep (${prevStart})` };
+  if (run) return { run: true, kind: 'run', why: `the ${run.name || 'workflow'} run ${run.id} changed since the last sweep` };
+  return { run: false, kind: 'idle', why: `nothing changed since the last sweep (${prevStart})` };
 }
 /** Hour in Europe/Dublin: the daily digest runs at 08:00 (REQ-COORD-4). */
 function dublinHour(now = new Date()) {
@@ -1918,14 +2045,14 @@ function withRetrySync(fn, { netRetries = BACKOFF.netTries, random = Math.random
 }
 
 module.exports = {
-  sweepNeeded, sweepOwnChange, SWEEP_IGNORE_LABELS, SWEEP_LOOPS,
+  sweepNeeded, sweepOwnChange, SWEEP_IGNORE_LABELS, SWEEP_LOOPS, CLOCK_SWEEP_HOURS, SWEEP_KINDS,
   withRetrySync, NET_ERR, netReason, scrubAuth, gitAuthEnv,
   retryableCall, withRetry, STALE_CI_CONCLUSIONS, updateConflict,
   digestStamp, ownerUnassign, OWNER_ASK_LABELS, CONSOLE_APP_BOT,
   OWNER, GATE_BOT, MERGE_BOT, REQUIRED_STATUSES, REQUIRED_CHECK,
   parseRiskRules, globToRegExp, tierForPath, riskFloor, effectiveTier,
   parseAutonomyLevel, effectiveLevel, requiredApprovals,
-  ownerApproval, ownerReviewAction, templateApproval, headApproval, tierApprovalStatus, qaLine, closingIssues, qaDispatchDecision, coolingStatus, gitBlobSha, renderMatch, renderDirection, RENDER_BRANCH_PREFIX, renderBranch, waiverCarries,
+  ownerApproval, ownerReviewAction, templateApproval, headApproval, tierApprovalStatus, qaLine, closingIssues, qaDispatchDecision, coolingStatus, gitBlobSha, renderMatch, renderDirection, templateChain, templateRangeTrust, templateMergeGreen, TEMPLATE_GREEN_STATUSES, RENDER_BRANCH_PREFIX, renderBranch, waiverCarries,
   parseWaiveCommands, securityMarker, readSecurityMarker, uniqueFindingIds, inert, securityWaiverState,
   trustedStatuses, fixRoundFrom, FIX_ROUND_MARKER, fixRoundClaimWinner, claimRunLine, claimIsRun, runClaims, fromGateBot, roundCapPlan, roundCapFindings, QA_FIX_MARKER, QA_STUCK_MARKER, QA_LINE_REPLAN_MARKER, ownerChangesPlan, OWNER_CHANGES_MARKER, ROUND_CAP_MARKER, sourceLine, qaCoveredPrs, runnerLost, qaRetryAction, qaReportPlan, qaFence, qaOutputTail, qaSummaryFiles, qaSummaryBlocks, qaSummariesSection, releaseRetryAction, mergeVerdict, guardCommits, guardVerdict, guardPrNumber, revertTrailer, GUARD_MARKER, guardActiveFor,
   ladderEvidence, failingTestLines, patchSize, coderStop, evidenceBlock,
