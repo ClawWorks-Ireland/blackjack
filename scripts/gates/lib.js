@@ -1929,7 +1929,13 @@ function sweepNeeded({ now = new Date(), prevStart = null, prevConclusion = null
   // change above. Only those loops: any other run, a project's own scheduled workflow included (#785 rev-4), or one
   // started by an event (a push, a PR, a review), is a change the sweep acts on.
   const clockwork = (r) => ['schedule', 'workflow_dispatch'].includes(r.event) && SWEEP_LOOPS.test(String(r.path || ''));
-  const run = runs.find((r) => String(r.id) !== String(self) && !/(^|\/)orchestrator\.yml$/.test(String(r.path || '')) && !clockwork(r)
+  // #1841: a run whose every job its `if` skipped did nothing. Each label or comment a team App makes starts such runs
+  // (retro and spec-plan run on every label and act on a few, security on every comment and acts on Delmar's waive,
+  // owner-unassign on every unlabel), so the last
+  // sweep's own edits, which #1540 stopped counting as item changes, came back as run changes and the next dispatched
+  // sweep ran the model for them: the orchestrator stayed 50-87% of five projects' cost in the week to 2026-12-13.
+  const skipped = (r) => r.conclusion === 'skipped';
+  const run = runs.find((r) => String(r.id) !== String(self) && !/(^|\/)orchestrator\.yml$/.test(String(r.path || '')) && !clockwork(r) && !skipped(r)
     && !(Date.parse(r.created_at) <= since && Date.parse(r.updated_at) <= since));
   if (run) return { run: true, kind: 'run', why: `the ${run.name || 'workflow'} run ${run.id} changed since the last sweep` };
   return { run: false, kind: 'idle', why: `nothing changed since the last sweep (${prevStart})` };

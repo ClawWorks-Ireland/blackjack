@@ -396,7 +396,12 @@ commands['sweep-check'] = async () => {
   const self = process.env.GITHUB_RUN_ID || null;
   let prevStart = null, prevConclusion = null, items = null, runs = null, events = null, comments = null;
   try {
-    const sweeps = ((await gh('GET', repo('/actions/workflows/orchestrator.yml/runs?per_page=20'))).workflow_runs || []).filter((r) => SWEEPS.includes(r.event));
+    // Each kind of sweep read on its own (#1841): one unfiltered page of 20 runs was mostly the event runs a team App's
+    // labels and comments start (their job skipped), so after a busy hour the last sweep fell off it, prevStart was
+    // unread and the model ran ('unread') whatever had changed. Newest first across both lists.
+    const listed = [];
+    for (const ev of SWEEPS) listed.push(...((await gh('GET', repo(`/actions/workflows/orchestrator.yml/runs?event=${ev}&per_page=5`))).workflow_runs || []));
+    const sweeps = listed.filter((r) => SWEEPS.includes(r.event)).sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
     const prev = sweeps.find((r) => String(r.id) !== String(self) && (r.run_started_at || r.created_at));
     if (prev) {
       prevStart = prev.run_started_at || prev.created_at;
