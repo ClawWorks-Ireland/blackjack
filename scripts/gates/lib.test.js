@@ -2151,6 +2151,31 @@ test('sweepNeeded: the clock sweep runs once a day besides the digest, and a dro
   }
 });
 
+test('sweepNeeded: a run whose jobs all skipped is not a change (#1841)', () => {
+  // The incident: the orchestrator was 50-87% of five projects' cost in the week to 2026-12-13, mostly dispatched sweeps.
+  // The 09:20 sweep labelled #5 (its own edit, #1540) and that label started retro and spec-plan runs whose jobs skipped
+  // (the label wasn't theirs); the 10:20 sweep read those runs as changes and ran the model.
+  const O = 'clawworks-orchestrator[bot]';
+  const item = { number: 5, updated_at: '2026-12-01T09:25:01Z', created_at: '2026-11-30T08:00:00Z', user: { login: 'clawworks-planner[bot]' }, labels: [] };
+  const base = { now: new Date('2026-12-01T10:20:00Z'), prevStart: '2026-12-01T09:20:00Z', prevConclusion: 'success', self: 900, items: [item],
+    events: [{ event: 'labeled', actor: { login: O }, created_at: '2026-12-01T09:25:00Z', issue: { number: 5 } }], comments: [] };
+  const run = (id, wf, event, conclusion) => ({ id, name: wf, path: `.github/workflows/${wf}.yml`, event, status: 'completed', conclusion, created_at: '2026-12-01T09:25:02Z', updated_at: '2026-12-01T09:25:09Z' });
+  const skippedRuns = [run(1, 'retro', 'issues', 'skipped'), run(2, 'spec-plan', 'issues', 'skipped'), run(3, 'security', 'issue_comment', 'skipped'), run(4, 'owner-unassign', 'issues', 'skipped')];
+  const r = G.sweepNeeded({ ...base, runs: skippedRuns });
+  assert.equal(r.run, false, 'its own label, and the runs that skipped on it: no model run');
+  assert.equal(r.kind, 'idle');
+  // a run that did something still counts, whatever its result
+  for (const c of ['success', 'failure', 'cancelled', null]) assert.equal(G.sweepNeeded({ ...base, runs: [...skippedRuns, run(5, 'spec-plan', 'issues', c)] }).kind, 'run', String(c));
+});
+
+test('sweep-check finds the last sweep however many event runs came after it (#1841)', () => {
+  const g = fs.readFileSync(path.join(__dirname, 'gate.js'), 'utf8');
+  const body = g.slice(g.indexOf("commands['sweep-check']"), g.indexOf("commands['carry-over']"));
+  assert.doesNotMatch(body, /orchestrator\.yml\/runs\?per_page=/, 'no unfiltered page, where event runs pushed the last sweep off');
+  assert.match(body, /for \(const ev of SWEEPS\) listed\.push\(\.\.\.\(\(await gh\('GET', repo\(`\/actions\/workflows\/orchestrator\.yml\/runs\?event=\$\{ev\}&per_page=5`\)\)\)\.workflow_runs \|\| \[\]\)\);/);
+  assert.match(body, /\.sort\(\(a, b\) => Date\.parse\(b\.created_at\) - Date\.parse\(a\.created_at\)\)/, 'newest first across both lists');
+});
+
 test('sweep-check reads who changed what, and leaves it unread when a page may not reach back (#1540)', () => {
   const gate = require('fs').readFileSync(require('path').join(__dirname, 'gate.js'), 'utf8');
   assert.match(gate, /\/issues\/events\?per_page=100/);
