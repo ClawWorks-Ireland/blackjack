@@ -789,12 +789,16 @@ function metricsRecord(text, ctx = {}) {
     advisor,
     outcome: r ? clean(r.subtype, /^[a-z_]{1,40}$/) || 'unknown' : 'no-result',
     error: r ? r.is_error === true : true,
+    // #1917: the run ended on the plan's usage or rate limit. REQ-CB-4's own test of the final result, so the record
+    // and the pause can't disagree, and limit hits can be counted for every role from records, never from a log.
+    limited: isUsageLimited(text),
     turns: n(r && r.num_turns),
     cost: Math.round(n(r && r.total_cost_usd) * 1e4) / 1e4,
     ms: n(r && r.duration_ms),
     denials: r ? (Array.isArray(r.permission_denials) ? r.permission_denials.length : n(r.permission_denials_count)) : 0,
     denied: deniedTools(r && r.permission_denials, init && init.cwd),
     tokens: { in: n(u.input_tokens), out: n(u.output_tokens), cacheRead: n(u.cache_read_input_tokens), cacheWrite: n(u.cache_creation_input_tokens) },
+    limits: planLimits(msgs),
   };
 }
 
@@ -840,6 +844,44 @@ function deniedTools(denials, cwd) {
       && [d.tool_input.file_path, d.tool_input.path, tool === 'Glob' && d.tool_input.pattern].some(outside)) key = `${tool}(outside)`;
     else if (tool === 'mcp' || /^mcp__/.test(tool)) key = tool.slice(0, 60);
     if (key in out || Object.keys(out).length < 20) out[key] = (out[key] || 0) + 1;
+  }
+  return out;
+}
+
+// The plan's rate-limit state in a run's record (#1917): at most this many windows, each named by a plain word.
+const LIMIT_WINDOWS = 8;
+const LIMIT_WORD = /^[a-z][a-z0-9_]{0,30}$/;
+/**
+ * The plan's rate-limit state a run saw (#1917; Delmar, 2026-12-14: "track the usage of the models against what that
+ * plan allows so that I don't exceed the limits and we go into a pause state"). The team saw a plan limit only once a
+ * run hit it (REQ-CB-4), and nothing measured the plan's windows. Claude Code's stream carries a `rate_limit_event`
+ * in every run (incident #21, above), so the record keeps the last state seen for each window, keyed by its window
+ * type (`rate_limit_info.rateLimitType`: `five_hour` in the event lib.test.js replays). The watcher can then measure
+ * the plan from the records it already collects, never from a log.
+ *  - A later event replaces a window's whole state: a figure from before a reset is never kept beside a newer
+ *    status. An event with nothing usable replaces nothing.
+ *  - `status`, `utilization` and `resetsAt` keep Claude Code's own names and values, only where an event reports
+ *    them (the usage figure rounded to 4 places). Nothing is converted or guessed here: a reader learns a unit from
+ *    real records.
+ *  - Only plain values are kept, as for the record's other fields: it is a job notice, a job that runs a model's code
+ *    can forge one, and the watcher renders records (#1148). A window type or a status is a LIMIT_WORD. An event with
+ *    no such window type is kept as `unknown`, so a state the stream gave is never lost for want of a name. At most
+ *    LIMIT_WINDOWS windows; a window already kept still takes its newer state.
+ */
+function planLimits(msgs) {
+  const out = {};
+  for (const m of Array.isArray(msgs) ? msgs : []) {
+    if (!m || m.type !== 'rate_limit_event') continue;
+    const info = m.rate_limit_info;
+    if (!info || typeof info !== 'object' || Array.isArray(info)) continue;
+    const state = {};
+    if (typeof info.status === 'string' && LIMIT_WORD.test(info.status)) state.status = info.status;
+    if (typeof info.utilization === 'number' && info.utilization >= 0 && info.utilization <= 1000) state.utilization = Math.round(info.utilization * 1e4) / 1e4;
+    if (Number.isInteger(info.resetsAt) && info.resetsAt > 0 && info.resetsAt < 1e14) state.resetsAt = info.resetsAt;
+    if (!Object.keys(state).length) continue;
+    const win = typeof info.rateLimitType === 'string' && LIMIT_WORD.test(info.rateLimitType) ? info.rateLimitType : 'unknown';
+    if (!Object.prototype.hasOwnProperty.call(out, win) && Object.keys(out).length >= LIMIT_WINDOWS) continue;
+    out[win] = state;
   }
   return out;
 }
