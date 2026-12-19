@@ -661,7 +661,13 @@ test('REQ-OPS-14 metrics record: built from the execution file, inputs validated
   ]);
   const r = G.metricsRecord(exec, { role: 'orchestrator', subject: '43', sha: 'abc1234', args: 'opus --effort high' });
   assert.deepEqual(r, { v: 1, role: 'orchestrator', subject: 43, sha: 'abc1234', attempt: null, model: 'claude-opus-5-5', effort: 'high', advisor: null,
-    outcome: 'success', error: false, turns: 29, cost: 0.71, ms: 125643, denials: 2, denied: { Bash: 1, Edit: 1 }, tokens: { in: 10, out: 2000, cacheRead: 90000, cacheWrite: 5000 } });
+    outcome: 'success', error: false, turns: 29, cost: 0.71, ms: 125643, denials: 2, denied: { Bash: 1, Edit: 1 }, tokens: { in: 10, out: 2000, cacheRead: 90000, cacheWrite: 5000 }, limited: false, limits: {} });
+  // #1917: the plan's rate-limit state the run saw. The CB-4 execution file (execFile, above) carries the stream's
+  // rate_limit_event, and the real limit text ends the run: the record says both, with nothing read from a log.
+  const hit = G.metricsRecord(execFile({ subtype: 'success', is_error: true, result: "You've hit your 5-hour limit · resets 7pm" }), { role: 'orchestrator' });
+  assert.deepEqual([hit.limited, hit.limits], [true, { five_hour: { status: 'allowed' } }]);
+  const fine = G.metricsRecord(execFile({ subtype: 'success', is_error: false, result: 'Done.' }), { role: 'orchestrator' });
+  assert.deepEqual([fine.limited, fine.limits], [false, { five_hour: { status: 'allowed' } }]);
   // the stream-json variant reports a count; a max-turns stop is an error outcome
   const lines = [JSON.stringify({ type: 'result', subtype: 'error_max_turns', is_error: true, num_turns: 50, total_cost_usd: 1.2, permission_denials_count: 6 })].join('\n');
   const m = G.metricsRecord(lines, { role: 'review-hunt', args: 'sonnet' });
