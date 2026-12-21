@@ -985,6 +985,91 @@ function nextRung(implementer, attempt, ctx = {}) {
   return { replan: true };
 }
 
+// ---------------------------------------------------------------- a paused project (#1949, REQ-FLOW-13)
+// Delmar, 2026-12-14: "stop them properly". On 2026-12-01 he paused his own focus on the products, but nothing paused
+// their teams: the orchestrators kept starting slices, and the PRs that need his approval kept reaching his queue
+// (finance-insights#149 and #153, SecurityClaw#181 and home-automation#83 on 2026-12-14). The only stop was a usage
+// limit (REQ-CB-4). The overlay line `paused: true` is the switch: implement.yml's gate asks `gate.js pause-check`
+// before it starts a run, so a paused project starts no new slice even with every workflow enabled.
+
+// What goes on during a pause, by label: an incident's or a security finding's slices (the slice's own label, or the
+// label of its `Part of #n` parent).
+const PAUSE_EXEMPT_LABELS = ['incident', 'security'];
+// A slice the team has already started: implement.yml's gate sets `status:in-progress` when a run goes ahead, and the
+// ladder adds `ladder-paused` when a usage limit pauses an attempt. Design round 1 of #1949 judged "in flight" from
+// the dispatch inputs alone. `gate.js ladder-resume` re-dispatches a throttled first attempt that left no artifact
+// with exactly a new slice's inputs, and takes `ladder-paused` off: held, that slice stayed In progress with nothing
+// left to restart it. So the slice's own state is read too.
+const PAUSE_STARTED_LABELS = ['status:in-progress', 'ladder-paused'];
+const PAUSE_REASONS = ['not-paused', 'in-flight', 'exempt', 'paused', 'pause-line-invalid'];
+
+/**
+ * The overlay's pause line (`.agents/PROJECT.md`): 'true', 'false' or 'invalid'. An overlay with no such line is
+ * 'false'. The line is `paused: true` or `paused: false` from the start of a line, and a ` # comment` may follow.
+ * Any other line that starts with the word (indented, another letter case, `paused : x`, `paused: yes`, a quoted
+ * value) and a second pause line are 'invalid': the gate reads that as paused (pauseDecision) and render.js refuses
+ * to render it (pauseRefusal), so a mistyped pause never reads as "not paused". render.js reads the overlay with this
+ * same function, so a render and the project's gate can't read one overlay two ways.
+ */
+function pauseSetting(projectMd) {
+  const lines = String(projectMd == null ? '' : projectMd).split('\n').map((l) => l.replace(/\r$/, '')).filter((l) => /^\s*paused\s*:/i.test(l));
+  if (!lines.length) return 'false';
+  if (lines.length > 1) return 'invalid';
+  const m = /^paused:[ \t]*(true|false)(?:[ \t]+#.*)?[ \t]*$/.exec(lines[0]);
+  return m ? m[1] : 'invalid';
+}
+
+/**
+ * An implement run's dispatch inputs as implement.yml's gate hands them over, in the ladder-resume marker's words:
+ * `attempt=1 pr= handoff_run= retry=0 pauses=0`. Returns { attempt, pr, handoff_run, retry, pauses } as text, or null
+ * when it isn't text, a word is missing, unknown or given twice, or a value isn't what implement.yml's own input
+ * check allows. null never reads as in flight (pauseDecision).
+ */
+function pauseRunInputs(text) {
+  if (typeof text !== 'string') return null;
+  const want = { attempt: /^[12]$/, pr: /^\d*$/, handoff_run: /^\d*$/, retry: /^[01]$/, pauses: /^\d{1,2}$/ };
+  const has = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+  const out = {};
+  for (const word of text.trim().split(/\s+/).filter(Boolean)) {
+    const i = word.indexOf('=');
+    const k = i > 0 ? word.slice(0, i) : '';
+    if (!has(want, k) || has(out, k) || !want[k].test(word.slice(i + 1))) return null;
+    out[k] = word.slice(i + 1);
+  }
+  return Object.keys(want).every((k) => has(out, k)) ? out : null;
+}
+
+/** The issue a slice is part of: the number on the first `Part of #<n>` line of its body, or null. */
+function sliceParent(body) {
+  const m = /^Part of #(\d{1,7})(?!\d)/m.exec(String(body || ''));
+  return m ? Number(m[1]) : null;
+}
+
+/**
+ * May this implement run start (#1949)? setting: pauseSetting's answer; run: the dispatch inputs as text
+ * (pauseRunInputs reads them); labels: the slice's; parentLabels: its parent's (sliceParent), [] when it has none.
+ * The first rule that matches:
+ *  1. the project isn't paused (exactly 'false') → start;
+ *  2. the run is in flight by its own inputs: a fix round on an open PR (`pr`), a second attempt, a hand-off from an
+ *     earlier attempt, an infra retry or a resumed never-ran pause → start, so work in flight reaches its stop point;
+ *  3. the slice is already started (PAUSE_STARTED_LABELS) → start: the same, read from the issue;
+ *  4. the slice or its parent is an incident or a security finding (PAUSE_EXEMPT_LABELS) → start;
+ *  5. otherwise it is a new slice → hold. An 'invalid' pause line holds too (fail closed), under its own reason.
+ * Returns { start, reason }, reason one of PAUSE_REASONS. gate.js pause-check calls it with what it has read so far
+ * (the overlay and the inputs, then the slice, then its parent), so a run that rule 1 or 2 starts costs no API call.
+ * It only ever answers "may a new run start": no review, merge or guard asks it, so a pause weakens no gate.
+ */
+function pauseDecision({ setting, run, labels = [], parentLabels = [] } = {}) {
+  if (setting === 'false') return { start: true, reason: 'not-paused' };
+  const r = pauseRunInputs(run);
+  if (r && (r.pr !== '' || r.handoff_run !== '' || r.attempt !== '1' || r.retry !== '0' || Number(r.pauses) > 0)) return { start: true, reason: 'in-flight' };
+  const names = (ls) => (Array.isArray(ls) ? ls : []).map((l) => (typeof l === 'string' ? l : l && l.name)).filter(Boolean);
+  const own = names(labels);
+  if (own.some((l) => PAUSE_STARTED_LABELS.includes(l))) return { start: true, reason: 'in-flight' };
+  if ([...own, ...names(parentLabels)].some((l) => PAUSE_EXEMPT_LABELS.includes(l))) return { start: true, reason: 'exempt' };
+  return { start: false, reason: setting === 'true' ? 'paused' : 'pause-line-invalid' };
+}
+
 // ---------------------------------------------------------------- publishing
 
 /** Implementers may never change these (spec §8.1); A10 proposals may, except `.github/`. */
@@ -2103,6 +2188,7 @@ module.exports = {
   ownerApproval, ownerReviewAction, templateApproval, headApproval, tierApprovalStatus, qaLine, closingIssues, qaDispatchDecision, coolingStatus, gitBlobSha, renderMatch, renderDirection, templateChain, templateRangeTrust, templateMergeGreen, TEMPLATE_GREEN_STATUSES, RENDER_BRANCH_PREFIX, renderBranch, waiverCarries,
   parseWaiveCommands, securityMarker, readSecurityMarker, uniqueFindingIds, inert, securityWaiverState,
   trustedStatuses, fixRoundFrom, FIX_ROUND_MARKER, fixRoundClaimWinner, claimRunLine, claimIsRun, runClaims, fromGateBot, roundCapPlan, roundCapFindings, QA_FIX_MARKER, QA_STUCK_MARKER, QA_LINE_REPLAN_MARKER, ownerChangesPlan, OWNER_CHANGES_MARKER, ROUND_CAP_MARKER, sourceLine, qaCoveredPrs, runnerLost, qaRetryAction, qaReportPlan, qaFence, qaOutputTail, qaSummaryFiles, qaSummaryBlocks, qaSummariesSection, releaseRetryAction, mergeVerdict, guardCommits, guardVerdict, guardPrNumber, revertTrailer, GUARD_MARKER, guardActiveFor,
+  pauseSetting, pauseRunInputs, sliceParent, pauseDecision, PAUSE_EXEMPT_LABELS, PAUSE_STARTED_LABELS, PAUSE_REASONS,
   ladderEvidence, failingTestLines, patchSize, coderStop, evidenceBlock,
   dublinHour, dublinDate, digestDue, decideFindings, applyRepro, carryOverRefusal, reviewRetryAction, ciRetryAction, modelNeverRan, parseLadderResume, MAX_NEVER_RAN, reviewRound, reviewedHead, roundKeepsPure, splitProposal, redactCredentials, a10ProposalOutcome, a10NothingPublished, A10_PUBLISHED_MARKER, templatePathFor, retargetPatch, declaredSpecTier, specApprovalDefaulted, specApprovalDefaultAsk, defaultPlanDecision, DEFAULT_PLAN_MARKER, isUsageLimited, execMessages, metricsRecord, metricsNotice, deniedTools, finalResult, nextRung, POLICY_RE, changedPaths, policyViolations, slicePolicyCheck, sliceConsoleReason, SLICE_CONSOLE_REASONS, sliceCheckResult, sliceCheckActions, SLICE_CHECK_BOTS, CODER_BOTS, fixRoundRefusal, supersededSlicePrs, closeSuperseded, parseManualChecks, owedNoteChecks, owedChecksFor, t3Verdict,
 };

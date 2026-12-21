@@ -33,6 +33,7 @@
  *   gate.js throttle-check --file F           REQ-CB-4: open the `throttled` issue if F shows a usage limit
  *   gate.js template-render --pr N            REQ-OPS-15: `template-render` status: is the PR exactly a render of an owner-merged template commit?
  *   gate.js slice-check --issue N [--apply]  REQ-FLOW-9: may this slice go to an implementer? ok=true | ok=false reason=policy|console-no-reason|no-files
+ *   gate.js pause-check --issue N --run "attempt=A pr=P handoff_run=H retry=R pauses=K"   REQ-FLOW-13: may this implement run start while the project is paused? start=true|false reason=<word>
  *   gate.js metrics --file F                  REQ-OPS-14: print F's team-metrics notice (env TM_ROLE, TM_SUBJECT, TM_SHA, TM_ATTEMPT, TM_ARGS)
  *   gate.js a10-publish --dir out [--incident N]   publish A10's output folder (no model in this step)
  *   gate.js owner-unassign --issue N         unassign the owner once an issue's ask ends, if the console assigned him
@@ -1394,6 +1395,30 @@ commands['slice-check'] = async () => {
   if (act.addLabels.length) await gh('POST', repo(`/issues/${args.issue}/labels`), { labels: act.addLabels });
   for (const l of act.removeLabels) await gh('DELETE', repo(`/issues/${args.issue}/labels/${encodeURIComponent(l)}`));
   if (act.comment) await gh('POST', repo(`/issues/${args.issue}/comments`), { body: act.comment });
+};
+
+// #1949 (REQ-FLOW-13): may this implement run start while the project is paused (the overlay line `paused: true`)?
+// implement.yml's gate asks before anything else. Prints exactly one line, `start=true reason=<word>` or
+// `start=false reason=<word>`, and exits 0 whatever the verdict; non-zero only on a bad argument or a read that
+// failed, which fails the gate job, so nothing starts. A project that isn't paused, and a run its own inputs show is
+// in flight, are answered with no API call. The decision is lib.js pauseDecision, and this command writes nothing.
+commands['pause-check'] = async () => {
+  if (!/^[0-9]+$/.test(String(args.issue || ''))) throw new Error('pause-check needs --issue <number>');
+  const setting = G.pauseSetting(projectMd());
+  const say = (x) => console.log(`start=${x.start} reason=${x.reason}`);
+  let d = G.pauseDecision({ setting, run: args.run });
+  if (d.start) return say(d);
+  const issue = await gh('GET', repo(`/issues/${args.issue}`));
+  d = G.pauseDecision({ setting, run: args.run, labels: issue.labels });
+  if (d.start) return say(d);
+  // The slice's parent (`Part of #n`): an incident's or a security finding's slices go on with it. Only a parent that
+  // isn't there (404, 410) counts as none; any other error fails the check, since a failed read is never an answer.
+  const parent = G.sliceParent(issue.body);
+  let parentLabels = [];
+  if (parent) {
+    try { parentLabels = (await gh('GET', repo(`/issues/${parent}`))).labels; } catch (e) { if (e.status !== 404 && e.status !== 410) throw e; }
+  }
+  return say(G.pauseDecision({ setting, run: args.run, labels: issue.labels, parentLabels }));
 };
 
 // Team v2.28.2: an ask label came off an issue. Unassign the owner now if the console made the assignment and
