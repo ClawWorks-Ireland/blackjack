@@ -176,3 +176,10 @@ jobs:
       - if: success() || failure()
         env: { GITHUB_TOKEN: "${{ github.token }}" }
         run: node scripts/gates/gate.js default-plan-sweep
+      # A `needs-spec`, or Delmar's own `spec-approved`, added while the project was paused started no run (spec-plan's
+      # route held it, REQ-FLOW-13) and gets no new label event. Start its spec writer or its planner, once per label
+      # event, when neither has answered it for 2 hours (#2204; lib.js heldPlanDecision). No model. Runs even if a
+      # step above failed.
+      - if: success() || failure()
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: node scripts/gates/gate.js held-plan-sweep

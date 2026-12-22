@@ -63,6 +63,7 @@ scripts/gates/lib.js
 scripts/gates/lib.test.js
 scripts/gates/package.json
 scripts/gates/pause-check.test.js
+scripts/gates/plan-pause.test.js
 scripts/gates/round-cap.test.js
 scripts/gates/runners.test.js
 scripts/gates/slice-check.test.js

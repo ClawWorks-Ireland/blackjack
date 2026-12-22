@@ -40,10 +40,22 @@ jobs:
           IS_FEATURE: ${{ contains(github.event.issue.labels.*.name, 'enhancement') }}
           IN_ISSUE: ${{ github.event.issue.number || inputs.issue }}
           IN_ROLE: ${{ inputs.role }}
+          IN_REPLAN: ${{ inputs.replan }}
         run: |
           ISSUE="$IN_ISSUE"; ROLE="$IN_ROLE"
           [[ "$ISSUE" =~ ^[0-9]+$ ]] || { echo "bad issue: $ISSUE"; exit 1; }
           [[ -z "$ROLE" || "$ROLE" =~ ^(spec|plan)$ ]] || { echo "bad role"; exit 1; }
+          # #2204 (REQ-FLOW-13; Delmar, 2026-12-14, stop them properly): a paused project (paused: true in the overlay)
+          # plans no new work. Asked before anything else is read or written, the default claim below included, so a
+          # held request leaves no comment, label or claim, and its issue is as it was for the resume. A re-plan of work
+          # in flight goes on (the needs-replan label, or a dispatch with role=plan and replan=true, which the round cap
+          # and the QA sweep send), and so does incident and security work: lib.js planPauseDecision. A check that
+          # fails (an API error, a bad argument) fails this job, so nothing starts.
+          KIND=new
+          if [ "$LABEL" = needs-replan ] || { [ "$ROLE" = plan ] && [ "$IN_REPLAN" = true ]; }; then KIND=replan; fi
+          PLAN_PAUSE=$(node scripts/gates/gate.js pause-check --issue "$ISSUE" --plan "$KIND")
+          echo "$PLAN_PAUSE"
+          if [[ "$PLAN_PAUSE" != "start=true "* ]]; then echo "::notice::#$ISSUE: no spec or plan run started: the project is paused ($PLAN_PAUSE)"; echo "role=" >> "$GITHUB_OUTPUT"; echo "issue=$ISSUE" >> "$GITHUB_OUTPUT"; exit 0; fi
           LEVEL=$(node scripts/gates/gate.js level)
           case "$LABEL" in
             needs-spec)   ROLE=spec ;;

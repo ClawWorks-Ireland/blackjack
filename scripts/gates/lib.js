@@ -1070,6 +1070,130 @@ function pauseDecision({ setting, run, labels = [], parentLabels = [] } = {}) {
   return { start: false, reason: setting === 'true' ? 'paused' : 'pause-line-invalid' };
 }
 
+// ---- The planning hold (#2204, left out of #1949; REQ-FLOW-13). #1949's gate holds only new slices: a paused
+//      project's spec writer and planner still ran, and their specs and plans still reached Delmar as asks. So
+//      spec-plan.yml's route asks `gate.js pause-check --plan <kind>` before it starts either, and the hourly
+//      default-plan sweep asks the same decision before it claims a default.
+
+// What a spec-plan run is for, as the route tells it. `replan` is a re-plan of work in flight: the `needs-replan`
+// label, or a dispatch with role=plan and replan=true (gate.js round-cap and the QA sweep send those). Everything
+// else is `new`: the `needs-spec` and `spec-approved` labels, and any other dispatch.
+const PLAN_KINDS = ['new', 'replan'];
+
+/**
+ * May the spec writer or the planner start on this issue (#2204)? setting: pauseSetting's answer; kind: one of
+ * PLAN_KINDS; labels: the issue's; parentLabels: its `Part of #n` parent's (sliceParent), [] when it has none. The
+ * first rule that matches:
+ *  1. the project isn't paused (exactly 'false') → start;
+ *  2. the run is a re-plan (exactly 'replan') → start: work in flight goes on to its stop point, and the slices a
+ *     re-plan writes are still held at implement.yml's gate while they are new (pauseDecision);
+ *  3. the issue or its parent is an incident or a security finding (PAUSE_EXEMPT_LABELS) → start;
+ *  4. otherwise it is planning for new work → hold. An 'invalid' pause line holds too (fail closed), under its own
+ *     reason, and so does a kind that isn't one of PLAN_KINDS: only an exact 'replan' is in flight.
+ * Returns { start, reason }, reason one of PAUSE_REASONS, as pauseDecision does. gate.js asks it with what it has
+ * read so far (the overlay and the kind, then the issue, then its parent), so a project that isn't paused and a
+ * re-plan cost no API call. It only ever answers "may a spec or plan run start": no review, merge or guard asks it,
+ * so a pause weakens no gate.
+ */
+function planPauseDecision({ setting, kind, labels = [], parentLabels = [] } = {}) {
+  if (setting === 'false') return { start: true, reason: 'not-paused' };
+  if (kind === 'replan') return { start: true, reason: 'in-flight' };
+  const names = (ls) => (Array.isArray(ls) ? ls : []).map((l) => (typeof l === 'string' ? l : l && l.name)).filter(Boolean);
+  if ([...names(labels), ...names(parentLabels)].some((l) => PAUSE_EXEMPT_LABELS.includes(l))) return { start: true, reason: 'exempt' };
+  return { start: false, reason: setting === 'true' ? 'paused' : 'pause-line-invalid' };
+}
+
+// ---- A request the pause held is started again by code (#2204; the design review's rev-1 on its spec). A label
+//      event is used up by the run it starts. A `needs-spec`, or a `spec-approved` Delmar adds, while the project is
+//      paused starts a route that holds it, and once the line reads `false` nothing started its run but the
+//      orchestrator, a model, remembering to dispatch it. The hold writes nothing on the issue, but GitHub has the
+//      record all the same: when the label was last added, and that neither the spec writer nor the planner has
+//      commented since. The watcher reports just that as a stalled spec after 6 hours (scripts/pc/health/stuck.js
+//      stalledSpec). `gate.js held-plan-sweep`, hourly and model-free next to the default-plan sweep, starts it.
+
+// The labels that ask for a run, and the role spec-plan.yml gives each. `needs-replan` is read only to see that a
+// re-plan was asked for last: a re-plan is never held (planPauseDecision), so it is never the sweep's to start.
+const HELD_PLAN_ROLES = { 'needs-spec': 'spec', 'spec-approved': 'plan' };
+const HELD_PLAN_REPLAN = 'needs-replan';
+// An item that waits for Delmar, and one whose plan exists (the spec labels stay on it): neither waits for a spec or
+// plan run. The watcher's own lists (stuck.js ASK_LABELS and PAST_PLAN, which a rendered project can't import);
+// scripts/team/project-pause.test.js keeps the two identical.
+const HELD_PLAN_ASK_LABELS = ['needs-human', 'status:awaiting-human'];
+const HELD_PLAN_PAST_LABELS = ['status:planned', 'status:in-progress', 'status:in-review', 'status:cooling', 'status:merging', 'status:releasing', 'status:done'];
+// Whose comment answers a request: the spec writer's (a spec, or its question) and the planner's. Nobody else's: the
+// orchestrator's own hand-off on a held issue ("the project is paused") must not hide the request.
+const HELD_PLAN_REPLY_BOTS = ['clawworks-spec-writer[bot]', 'clawworks-planner[bot]'];
+// How old a label is before the sweep takes it. Its own run may still be going: 5 minutes of route and 30 of agent by
+// spec-plan.yml's timeouts, and a wait for a runner before each. Two hours is past that, and under the watcher's 6
+// (stuck.js specStalledHours), so the sweep starts a held request before a stalled-spec report would name it.
+const HELD_PLAN_MIN_HOURS = 2;
+// The one-run claim, by label event: the gate bot posts it before the dispatch (gate.js markThenDispatch).
+const HELD_PLAN_MARKER = (eventId) => `<!-- held-plan:${String(eventId).replace(/\D/g, '')} -->`;
+
+/**
+ * Why this issue's labels alone say it waits for no spec or plan run, or '' when they don't settle it: it carries
+ * neither label of HELD_PLAN_ROLES, it waits for Delmar, or its plan exists. gate.js asks this before it spends a
+ * read on the issue's events and comments.
+ */
+function heldPlanLabels(labels = []) {
+  const ns = (Array.isArray(labels) ? labels : []).map((l) => (typeof l === 'string' ? l : l && l.name)).filter(Boolean);
+  if (!Object.keys(HELD_PLAN_ROLES).some((l) => ns.includes(l))) return 'it has no needs-spec and no spec-approved label';
+  const ask = ns.filter((l) => HELD_PLAN_ASK_LABELS.includes(l));
+  if (ask.length) return `it waits for Delmar (${ask.join(', ')})`;
+  const past = ns.filter((l) => HELD_PLAN_PAST_LABELS.includes(l));
+  if (past.length) return `its plan exists (${past.join(', ')})`;
+  return '';
+}
+
+/**
+ * Does the hourly sweep start a spec or plan run for this open issue (#2204)? labels: the issue's; events: its
+ * events as the API lists them ({ id, event, label: { name }, actor: { login }, created_at }); comments: [{ login,
+ * body, at }], at being created_at; now: a Date or milliseconds. The first rule that matches:
+ *  1. the labels settle it (heldPlanLabels) → no;
+ *  2. its request is the label added last, by its newest `labeled` event, among needs-spec, spec-approved and
+ *     needs-replan that are on the issue now. None read, or one whose time or id can't be read → no. A re-plan → no:
+ *     a re-plan is never held;
+ *  3. a `spec-approved` whose label event is not the owner's → no. A dispatch with role=plan skips the route's
+ *     sender, level and TIER checks (spec-check), so the sweep takes only the approval the route takes unchecked;
+ *  4. the label is younger than HELD_PLAN_MIN_HOURS, or the clock can't be read → no: its own run may be going;
+ *  5. the spec writer or the planner has commented since the label (a comment of theirs with no readable time
+ *     counts) → no: the request was answered;
+ *  6. the gate bot's claim for this label event is there → no: the sweep started it already. For a plan, so does a
+ *     default-plan claim since the label: the default-plan sweep or the route started that planner;
+ *  7. otherwise → start, with the role of HELD_PLAN_ROLES.
+ * Returns { start, role, event, why }; event is { id, label, actor, at } once rule 2 has found it. It can't tell a
+ * request the pause held from one whose run died with no comment, and starts both: once per label event.
+ */
+function heldPlanDecision({ labels = [], events = [], comments = [], now = Date.now() } = {}, owner = OWNER) {
+  const no = (why, event = null) => ({ start: false, role: null, event, why });
+  const settled = heldPlanLabels(labels);
+  if (settled) return no(settled);
+  const ns = (Array.isArray(labels) ? labels : []).map((l) => (typeof l === 'string' ? l : l && l.name)).filter(Boolean);
+  const asked = [...Object.keys(HELD_PLAN_ROLES), HELD_PLAN_REPLAN].filter((l) => ns.includes(l));
+  let last = null;
+  for (const e of Array.isArray(events) ? events : []) {
+    if (!e || e.event !== 'labeled' || !e.label || !asked.includes(e.label.name)) continue;
+    const at = Date.parse(e.created_at);
+    if (Number.isNaN(at)) return no(`the time of its ${e.label.name} label event is unreadable`);
+    if (!last || at >= last.at) last = { id: e.id, label: e.label.name, actor: (e.actor && e.actor.login) || '', at };
+  }
+  if (!last) return no('no label event was read for its request');
+  if (last.label === HELD_PLAN_REPLAN) return no('a re-plan was asked for last, and a re-plan is never held', last);
+  if (!Number.isInteger(last.id) || last.id <= 0) return no(`its ${last.label} label event has no id to claim`, last);
+  const role = HELD_PLAN_ROLES[last.label];
+  if (role === 'plan' && last.actor !== owner) return no(`spec-approved was added by ${last.actor || 'an unknown actor'}, not by ${owner}: only spec-plan's route judges that approval`, last);
+  const t = now instanceof Date ? now.getTime() : Number(now);
+  if (!(t - last.at >= HELD_PLAN_MIN_HOURS * 3600e3)) return no(`${last.label} was added under ${HELD_PLAN_MIN_HOURS} hours ago, so its own run may still be going`, last);
+  const cs = (Array.isArray(comments) ? comments : []).filter(Boolean);
+  const since = (c) => { const at = Date.parse(c.at); return Number.isNaN(at) || at > last.at; };
+  const text = (c) => String(c.body || '');
+  const reply = cs.find((c) => HELD_PLAN_REPLY_BOTS.includes(c.login) && since(c));
+  if (reply) return no(`${reply.login} has commented since ${last.label} was added`, last);
+  if (cs.some((c) => c.login === GATE_BOT && text(c).includes(HELD_PLAN_MARKER(last.id)))) return no(`the sweep already started a run for this ${last.label}`, last);
+  if (role === 'plan' && cs.some((c) => c.login === GATE_BOT && /<!-- default-plan:\d+ -->/.test(text(c)) && since(c))) return no('its planner was started for an ask default since the approval', last);
+  return { start: true, role, event: last, why: '`' + last.label + '` was added at ' + new Date(last.at).toISOString() + ' and neither the spec writer nor the planner has answered it' };
+}
+
 // ---------------------------------------------------------------- publishing
 
 /** Implementers may never change these (spec §8.1); A10 proposals may, except `.github/`. */
@@ -2188,7 +2312,8 @@ module.exports = {
   ownerApproval, ownerReviewAction, templateApproval, headApproval, tierApprovalStatus, qaLine, closingIssues, qaDispatchDecision, coolingStatus, gitBlobSha, renderMatch, renderDirection, templateChain, templateRangeTrust, templateMergeGreen, TEMPLATE_GREEN_STATUSES, RENDER_BRANCH_PREFIX, renderBranch, waiverCarries,
   parseWaiveCommands, securityMarker, readSecurityMarker, uniqueFindingIds, inert, securityWaiverState,
   trustedStatuses, fixRoundFrom, FIX_ROUND_MARKER, fixRoundClaimWinner, claimRunLine, claimIsRun, runClaims, fromGateBot, roundCapPlan, roundCapFindings, QA_FIX_MARKER, QA_STUCK_MARKER, QA_LINE_REPLAN_MARKER, ownerChangesPlan, OWNER_CHANGES_MARKER, ROUND_CAP_MARKER, sourceLine, qaCoveredPrs, runnerLost, qaRetryAction, qaReportPlan, qaFence, qaOutputTail, qaSummaryFiles, qaSummaryBlocks, qaSummariesSection, releaseRetryAction, mergeVerdict, guardCommits, guardVerdict, guardPrNumber, revertTrailer, GUARD_MARKER, guardActiveFor,
-  pauseSetting, pauseRunInputs, sliceParent, pauseDecision, PAUSE_EXEMPT_LABELS, PAUSE_STARTED_LABELS, PAUSE_REASONS,
+  pauseSetting, pauseRunInputs, sliceParent, pauseDecision, PAUSE_EXEMPT_LABELS, PAUSE_STARTED_LABELS, PAUSE_REASONS, PLAN_KINDS, planPauseDecision,
+  HELD_PLAN_ROLES, HELD_PLAN_ASK_LABELS, HELD_PLAN_PAST_LABELS, HELD_PLAN_REPLY_BOTS, HELD_PLAN_MIN_HOURS, HELD_PLAN_MARKER, heldPlanLabels, heldPlanDecision,
   ladderEvidence, failingTestLines, patchSize, coderStop, evidenceBlock,
   dublinHour, dublinDate, digestDue, decideFindings, applyRepro, carryOverRefusal, reviewRetryAction, ciRetryAction, modelNeverRan, parseLadderResume, MAX_NEVER_RAN, reviewRound, reviewedHead, roundKeepsPure, splitProposal, redactCredentials, a10ProposalOutcome, a10NothingPublished, A10_PUBLISHED_MARKER, templatePathFor, retargetPatch, declaredSpecTier, specApprovalDefaulted, specApprovalDefaultAsk, defaultPlanDecision, DEFAULT_PLAN_MARKER, isUsageLimited, execMessages, metricsRecord, metricsNotice, deniedTools, finalResult, nextRung, POLICY_RE, changedPaths, policyViolations, slicePolicyCheck, sliceConsoleReason, SLICE_CONSOLE_REASONS, sliceCheckResult, sliceCheckActions, SLICE_CHECK_BOTS, CODER_BOTS, fixRoundRefusal, supersededSlicePrs, closeSuperseded, parseManualChecks, owedNoteChecks, owedChecksFor, t3Verdict,
 };
