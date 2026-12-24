@@ -34,6 +34,7 @@
  *   gate.js template-render --pr N            REQ-OPS-15: `template-render` status: is the PR exactly a render of an owner-merged template commit?
  *   gate.js slice-check --issue N [--apply]  REQ-FLOW-9: may this slice go to an implementer? ok=true | ok=false reason=policy|console-no-reason|no-files
  *   gate.js pause-check --issue N --run "attempt=A pr=P handoff_run=H retry=R pauses=K"   REQ-FLOW-13: may this implement run start while the project is paused? start=true|false reason=<word>
+ *   gate.js pause-check --issue N --plan new|replan   REQ-FLOW-13 (#2204): may a spec or plan run start on this issue while the project is paused? The same answer line
  *   gate.js metrics --file F                  REQ-OPS-14: print F's team-metrics notice (env TM_ROLE, TM_SUBJECT, TM_SHA, TM_ATTEMPT, TM_ARGS)
  *   gate.js a10-publish --dir out [--incident N]   publish A10's output folder (no model in this step)
  *   gate.js owner-unassign --issue N         unassign the owner once an issue's ask ends, if the console assigned him
@@ -871,12 +872,58 @@ commands['default-plan-sweep'] = async () => {
       const comments = (await all(repo(`/issues/${it.number}/comments`))).map((c) => ({ id: c.id, login: c.user && c.user.login, body: c.body }));
       const d = G.defaultPlanDecision(it.labels || [], comments, defaultOverlay());
       if (!d.plan) continue;
+      // #2204 (REQ-FLOW-13): a paused project plans no new work. Asked before the claim: with the hold only in
+      // spec-plan's route, the claim would go up, the route would hold the run, and this default would never plan
+      // again. Held here, the default stays unclaimed and the first sweep after the pause plans it, once. Reads only;
+      // a read that fails counts this issue as failed, like any other error in this loop.
+      const may = await planMayStart(G.pauseSetting(projectMd()), 'new', it.number, it);
+      if (!may.start) { console.log(`#${it.number}: ${d.why}; held: the project is paused (${may.reason}, REQ-FLOW-13)`); continue; }
       console.log(`#${it.number}: ${d.why}; ${args.dry ? 'would dispatch' : 'dispatching'} the planner`);
       if (args.dry) continue;
       await markThenDispatch(it.number, defaultPlanBody(it.number, d.ask.id, 'the hourly default-plan sweep'), 'spec-plan.yml', { issue: String(it.number), role: 'plan' });
     } catch (e) { failed++; console.error(`#${it.number}: ${e.message}`); }
   }
   if (failed) throw new Error(`default-plan-sweep: ${failed} issue(s) failed; the next sweep retries them`);
+};
+
+// #2204 (REQ-FLOW-13; the design review's rev-1 on its spec): the requests a pause held, started again by code.
+// Model-free, run hourly by orchestrator.yml's qa-sweep job after the default-plan sweep. A label event is used up by
+// the run it starts, so a `needs-spec`, or Delmar's own `spec-approved`, that spec-plan's route held starts nothing
+// once the line reads `false`: only the orchestrator, a model, remembering to dispatch it would have. The hold writes
+// nothing, but GitHub has the record: when the label was last added, and that neither the spec writer nor the planner
+// has commented since (what the watcher reports as a stalled spec after 6 hours). lib.js heldPlanDecision reads it.
+// The claim goes up before the dispatch and comes down if the dispatch fails (markThenDispatch), so each label event
+// starts one run. While the project is paused nothing starts but incident and security work (planMayStart, asked
+// before the issue's events and comments are read), and nothing starts while a usage limit is open (REQ-CB-4): that
+// run would die with no comment and the label's one claim would be spent. A request whose own run died is started
+// the same way: the record can't tell the two apart, and it is the dispatch a stalled-spec report asks for.
+const heldPlanBody = (n, d) => `${G.HELD_PLAN_MARKER(d.event.id)}\nROLE: Orchestrator (A0)   ITEM: #${n}   RESULT: done\n` +
+  `WHAT CHANGED: ${d.why}, so the ${d.role === 'spec' ? 'spec writer' : 'planner'} starts (via the hourly held-plan sweep; REQ-FLOW-13, template #2204). A paused project holds such a request and leaves nothing on the issue.\n` +
+  `NEXT: ${d.role === 'spec' ? 'A1 Spec Writer: write the spec' : 'A2 Planner: plan the approved spec'}. This label starts no second run by the sweep.`;
+commands['held-plan-sweep'] = async () => {
+  if ((await all(repo('/issues?state=open&labels=throttled'))).length) { console.log('held-plan-sweep: a throttled issue is open; nothing started and nothing claimed'); return; }
+  const setting = G.pauseSetting(projectMd());
+  const seen = new Set();
+  let failed = 0;
+  for (const label of Object.keys(G.HELD_PLAN_ROLES)) {
+    for (const it of await all(repo(`/issues?state=open&labels=${label}`))) {
+      if (it.pull_request || seen.has(it.number)) continue;
+      seen.add(it.number);
+      if (G.heldPlanLabels(it.labels)) continue;   // it waits for Delmar, or its plan exists: no read is spent on it
+      try {
+        const may = await planMayStart(setting, 'new', it.number, it);
+        if (!may.start) { console.log(`#${it.number}: held: the project is paused (${may.reason}, REQ-FLOW-13)`); continue; }
+        const events = await all(repo(`/issues/${it.number}/events`));
+        const comments = (await all(repo(`/issues/${it.number}/comments`))).map((c) => ({ id: c.id, login: c.user && c.user.login, body: c.body, at: c.created_at }));
+        const d = G.heldPlanDecision({ labels: it.labels, events, comments, now: Date.now() });
+        if (!d.start) { console.log(`#${it.number}: not started: ${d.why}`); continue; }
+        console.log(`#${it.number}: ${d.why}; ${args.dry ? 'would dispatch' : 'dispatching'} the ${d.role === 'spec' ? 'spec writer' : 'planner'}`);
+        if (args.dry) continue;
+        await markThenDispatch(it.number, heldPlanBody(it.number, d), 'spec-plan.yml', { issue: String(it.number), role: d.role });
+      } catch (e) { failed++; console.error(`#${it.number}: ${e.message}`); }
+    }
+  }
+  if (failed) throw new Error(`held-plan-sweep: ${failed} issue(s) failed; the next sweep retries them`);
 };
 
 commands['repro-run'] = async () => {
@@ -1248,8 +1295,9 @@ commands['template-render'] = async () => {
   // #681: review.yml and security.yml skip the watcher's re-render branches, so this gate gives their verdicts too.
   // A failure fails both (it isn't the reviewed template code, and no model will review it): the PR goes red,
   // never sits pending, and the next daily re-render supersedes it. One exception (`hold`, #1565): an exact render
-  // whose only merges not by the owner are verified green merges on green (lib.js templateMergeGreen) passes both
-  // and fails `template-render`, so it waits for his own approval of the head, at any tier (lib.js tierApprovalStatus).
+  // whose only merges not by the owner are verified green merges on green (lib.js templateMergeGreen), at least one of
+  // them not the build of a core spec he approved (#2281, lib.js templateSpecMerge), passes both and fails
+  // `template-render`, so it waits for his own approval of the head, at any tier (lib.js tierApprovalStatus).
   const render = G.renderBranch(pr, REPO);
   const reviews = async (state, why) => {
     if (!render) return;
@@ -1301,13 +1349,47 @@ commands['template-render'] = async () => {
   // merged is not enough: the template's main has no branch protection. One compare page, at most MAX_MERGES merges
   // read, and one statuses read for each the merge App merged, so the calls stay bounded. A read error, a merge that
   // is neither, or a range too long to check is red, never pending and never held: that code is not known to be
-  // reviewed. This runs before the template's render.js does. A range with verified merges on green gives no template
-  // approval but is no dead end (`held`): once the render is proved exact it waits for his own approval of the head.
+  // reviewed. This runs before the template's render.js does. A verified merge on green carries his approval only as
+  // the build of a core spec he approved (#2281, below). A range with any other gives no template approval but is no
+  // dead end (`held`): once the render is proved exact it waits for his own approval of the head.
   const MAX_MERGES = 30;
   let trust;
   try {
     const prs = {};
     const walk = G.templateChain(range, baseSrc, src, MAX_MERGES + 1);
+    // #2281 (Delmar, 2026-12-20: "A"): a verified merge on green carries his approval when it is the build of a core
+    // spec he approved (lib.js templateSpecMerge). For each merge the App made, this reads what that rule needs and no
+    // more, with the two tokens this job already has: the PR's commits, the files the merge changed (its first parent
+    // compared with it), the boundary list at that parent and, only for the build of a core spec, the spec and its
+    // statuses. A boundary list, a spec or a status list that is not there (a 404, or a 422 for a sha GitHub can't
+    // resolve) is an answer: that merge holds the render, as before. Any other failed read throws, and fails the check.
+    const maybeJson = async (url, token) => {
+      try { return await (await tget(url, token)).json(); } catch (e) { if (/: (?:404|422)$/.test(String(e && e.message))) return null; throw e; }
+    };
+    const textOf = (f) => (f && f.type === 'file' && f.encoding === 'base64' ? Buffer.from(String(f.content || ''), 'base64').toString('utf8') : null);
+    // Design round 1's rev-2 on #2281: the job ends after 10 minutes with no status at all, and one read can take
+    // minutes of retries on a network drop. So these reads stop once 4 minutes of the range check have gone: a merge
+    // left unread holds the render (held, never pending), and the next daily re-render reads it again.
+    const SPEC_READS_MS = 4 * 60 * 1000;
+    const specReadsEnd = Date.now() + SPEC_READS_MS;
+    const specBuild = async (c, f) => {
+      const row = ((range && range.commits) || []).find((x) => x.sha === c);
+      const parent = row && row.parents && row.parents[0] ? row.parents[0].sha : null;
+      const build = { head_ref: f.head && f.head.ref, head_repo: f.head && f.head.repo && f.head.repo.full_name, user: f.user && f.user.login, merged_at: f.merged_at, commits: null, files: null, boundary: null, spec: null, statuses: null };
+      const commits = await (await tget(`repos/${TEMPLATE}/pulls/${f.number}/commits?per_page=100`)).json();
+      build.commits = Array.isArray(commits) ? commits.map((x) => String((x && x.commit && x.commit.message) || '')) : null;
+      if (!/^[0-9a-f]{40}$/.test(String(parent))) return build;
+      const diff = await (await tget(`repos/${TEMPLATE}/compare/${parent}...${c}`)).json();
+      build.files = diff && Array.isArray(diff.files) ? diff.files.map((x) => ({ filename: x.filename, previous_filename: x.previous_filename, status: x.status })) : null;
+      build.boundary = textOf(await maybeJson(`repos/${TEMPLATE}/contents/${G.TEMPLATE_BOUNDARY_FILE}?ref=${parent}`));
+      // Only the build of a core spec can count, so only its spec and that spec's statuses are read.
+      const sb = G.templateSpecBuild(build, TEMPLATE);
+      if (sb.ok && sb.core && sb.specMergeCore) {
+        build.spec = textOf(await maybeJson(`repos/${TEMPLATE}/contents/${G.TEMPLATE_SPEC_FILE}?ref=${sb.spec}`));
+        build.statuses = await maybeJson(`repos/${TEMPLATE}/commits/${sb.spec}/statuses?per_page=100`, process.env.TEMPLATE_STATUS_TOKEN);
+      }
+      return build;
+    };
     // templateRangeTrust refuses a chain over the cap before it looks at `prs`, so nothing is read for one.
     for (const c of walk.chain.length > MAX_MERGES ? [] : walk.chain) {
       const pr0 = (await (await tget(`repos/${TEMPLATE}/commits/${c}/pulls`)).json()).find((p) => p.merge_commit_sha === c && p.merged_at);
@@ -1319,9 +1401,11 @@ commands['template-render'] = async () => {
       if (f.merged_by && f.merged_by.login === G.MERGE_BOT && /^[0-9a-f]{40}$/.test(String(prs[c].head_sha))) {
         if (!process.env.TEMPLATE_STATUS_TOKEN) throw new Error('no TEMPLATE_STATUS_TOKEN to read the template\'s statuses with');
         prs[c].statuses = await (await tget(`repos/${TEMPLATE}/commits/${prs[c].head_sha}/statuses?per_page=100`, process.env.TEMPLATE_STATUS_TOKEN)).json();
+        // #2281: what this merge built, read inside the time budget above; left unread, it holds the render.
+        if (Date.now() < specReadsEnd) prs[c].build = await specBuild(c, f);
       }
     }
-    trust = G.templateRangeTrust({ baseSrc, src, compare: range, prs, owner: OWNER_LOGIN, maxMerges: MAX_MERGES });
+    trust = G.templateRangeTrust({ baseSrc, src, compare: range, prs, owner: OWNER_LOGIN, maxMerges: MAX_MERGES, template: TEMPLATE });
   } catch (e) {
     trust = { ok: false, why: `could not verify the template range: ${String(e.message).slice(0, 100)}` };
   }
@@ -1372,7 +1456,9 @@ commands['template-render'] = async () => {
     console.log(`#${args.pr}: exact render of template ${src.slice(0, 7)}, approval held: ${hold}`);
     return;
   }
-  await setStatus(head, 'template-render', 'success', `Exact render of template ${src.slice(0, 7)} (#${merged.number}, by @${OWNER_LOGIN}) onto main ${pr.base.sha.slice(0, 7)}`);
+  // #2281: whose approval the render carries: his own merges, and the merges on green that are builds of core specs he approved.
+  const by = trust.counted && trust.counted.length ? `${trust.merges - trust.counted.length} of its merges by @${OWNER_LOGIN}, ${trust.counted.length} builds of core specs he approved` : `by @${OWNER_LOGIN}`;
+  await setStatus(head, 'template-render', 'success', `Exact render of template ${src.slice(0, 7)} (#${merged.number}, ${by}) onto main ${pr.base.sha.slice(0, 7)}`);
   await reviews('success', `exact render of template #${merged.number}`);
   console.log(`#${args.pr}: exact render of template ${src.slice(0, 7)} (#${merged.number})`);
 };
@@ -1397,6 +1483,26 @@ commands['slice-check'] = async () => {
   if (act.comment) await gh('POST', repo(`/issues/${args.issue}/comments`), { body: act.comment });
 };
 
+// #2204 (REQ-FLOW-13): may a spec or plan run start on issue n while the project is paused? lib.js planPauseDecision
+// decides, asked with what has been read so far, as pause-check asks pauseDecision below: nothing (a project that
+// isn't paused, and a re-plan, cost no API call), then the issue's labels, then its `Part of #n` parent's. Only a
+// parent that isn't there (404, 410) counts as none; any other error throws, since a failed read is never an answer.
+// known: the issue, when the caller has read it already (the default-plan and held-plan sweeps' lists). It writes
+// nothing.
+async function planMayStart(setting, kind, n, known = null) {
+  let d = G.planPauseDecision({ setting, kind });
+  if (d.start) return d;
+  const issue = known || await gh('GET', repo(`/issues/${n}`));
+  d = G.planPauseDecision({ setting, kind, labels: issue.labels });
+  if (d.start) return d;
+  const parent = G.sliceParent(issue.body);
+  let parentLabels = [];
+  if (parent) {
+    try { parentLabels = (await gh('GET', repo(`/issues/${parent}`))).labels; } catch (e) { if (e.status !== 404 && e.status !== 410) throw e; }
+  }
+  return G.planPauseDecision({ setting, kind, labels: issue.labels, parentLabels });
+}
+
 // #1949 (REQ-FLOW-13): may this implement run start while the project is paused (the overlay line `paused: true`)?
 // implement.yml's gate asks before anything else. Prints exactly one line, `start=true reason=<word>` or
 // `start=false reason=<word>`, and exits 0 whatever the verdict; non-zero only on a bad argument or a read that
@@ -1406,6 +1512,13 @@ commands['pause-check'] = async () => {
   if (!/^[0-9]+$/.test(String(args.issue || ''))) throw new Error('pause-check needs --issue <number>');
   const setting = G.pauseSetting(projectMd());
   const say = (x) => console.log(`start=${x.start} reason=${x.reason}`);
+  // --plan new|replan (#2204): the question is a spec or plan run, not an implement run. spec-plan.yml's route asks
+  // it before it starts the spec writer or the planner (planMayStart above). Anything but one of lib.js PLAN_KINDS
+  // is a bad argument: the command fails, so the route job fails and nothing starts.
+  if (args.plan !== undefined) {
+    if (!G.PLAN_KINDS.includes(args.plan)) throw new Error('pause-check --plan needs new or replan');
+    return say(await planMayStart(setting, args.plan, args.issue));
+  }
   let d = G.pauseDecision({ setting, run: args.run });
   if (d.start) return say(d);
   const issue = await gh('GET', repo(`/issues/${args.issue}`));

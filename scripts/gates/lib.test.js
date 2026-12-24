@@ -1148,7 +1148,7 @@ test('#1565 (A7 sec-1 on #1658): a merge not by the owner counts only as a verif
   assert.equal(G.templateMergeGreen(own(1, m1)).ok, false, 'the owner is not the merge App');
   // the gate: one statuses read, only for a merge-App merge, with the second token, inside the try that fails
   const body = templateRenderBody();
-  assert.equal(body.split('/statuses?per_page=100').length - 1, 1, 'one statuses read');
+  assert.equal(body.split('/statuses?per_page=100').length - 1, 2, "two statuses reads: a merge on green's head, and (#2281) the spec commit of a core spec build");
   assert.match(body, /if \(f\.merged_by && f\.merged_by\.login === G\.MERGE_BOT && [^\n]*\{\n\s*if \(!process\.env\.TEMPLATE_STATUS_TOKEN\) throw new Error\([^\n]*\n\s*prs\[c\]\.statuses = await \(await tget\(`[^`]*\/statuses\?per_page=100`, process\.env\.TEMPLATE_STATUS_TOKEN\)\)/);
   assert.match(body, /for \(const c of walk\.chain\.length > MAX_MERGES \? \[\] : walk\.chain\) \{/);
   const tryAt = body.indexOf('let trust;\n  try {'), readAt = body.indexOf('/statuses?per_page=100'), catchAt = body.indexOf('} catch (e) {\n    trust = { ok: false');

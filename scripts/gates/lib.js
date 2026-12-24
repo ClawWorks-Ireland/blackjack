@@ -1070,6 +1070,130 @@ function pauseDecision({ setting, run, labels = [], parentLabels = [] } = {}) {
   return { start: false, reason: setting === 'true' ? 'paused' : 'pause-line-invalid' };
 }
 
+// ---- The planning hold (#2204, left out of #1949; REQ-FLOW-13). #1949's gate holds only new slices: a paused
+//      project's spec writer and planner still ran, and their specs and plans still reached Delmar as asks. So
+//      spec-plan.yml's route asks `gate.js pause-check --plan <kind>` before it starts either, and the hourly
+//      default-plan sweep asks the same decision before it claims a default.
+
+// What a spec-plan run is for, as the route tells it. `replan` is a re-plan of work in flight: the `needs-replan`
+// label, or a dispatch with role=plan and replan=true (gate.js round-cap and the QA sweep send those). Everything
+// else is `new`: the `needs-spec` and `spec-approved` labels, and any other dispatch.
+const PLAN_KINDS = ['new', 'replan'];
+
+/**
+ * May the spec writer or the planner start on this issue (#2204)? setting: pauseSetting's answer; kind: one of
+ * PLAN_KINDS; labels: the issue's; parentLabels: its `Part of #n` parent's (sliceParent), [] when it has none. The
+ * first rule that matches:
+ *  1. the project isn't paused (exactly 'false') → start;
+ *  2. the run is a re-plan (exactly 'replan') → start: work in flight goes on to its stop point, and the slices a
+ *     re-plan writes are still held at implement.yml's gate while they are new (pauseDecision);
+ *  3. the issue or its parent is an incident or a security finding (PAUSE_EXEMPT_LABELS) → start;
+ *  4. otherwise it is planning for new work → hold. An 'invalid' pause line holds too (fail closed), under its own
+ *     reason, and so does a kind that isn't one of PLAN_KINDS: only an exact 'replan' is in flight.
+ * Returns { start, reason }, reason one of PAUSE_REASONS, as pauseDecision does. gate.js asks it with what it has
+ * read so far (the overlay and the kind, then the issue, then its parent), so a project that isn't paused and a
+ * re-plan cost no API call. It only ever answers "may a spec or plan run start": no review, merge or guard asks it,
+ * so a pause weakens no gate.
+ */
+function planPauseDecision({ setting, kind, labels = [], parentLabels = [] } = {}) {
+  if (setting === 'false') return { start: true, reason: 'not-paused' };
+  if (kind === 'replan') return { start: true, reason: 'in-flight' };
+  const names = (ls) => (Array.isArray(ls) ? ls : []).map((l) => (typeof l === 'string' ? l : l && l.name)).filter(Boolean);
+  if ([...names(labels), ...names(parentLabels)].some((l) => PAUSE_EXEMPT_LABELS.includes(l))) return { start: true, reason: 'exempt' };
+  return { start: false, reason: setting === 'true' ? 'paused' : 'pause-line-invalid' };
+}
+
+// ---- A request the pause held is started again by code (#2204; the design review's rev-1 on its spec). A label
+//      event is used up by the run it starts. A `needs-spec`, or a `spec-approved` Delmar adds, while the project is
+//      paused starts a route that holds it, and once the line reads `false` nothing started its run but the
+//      orchestrator, a model, remembering to dispatch it. The hold writes nothing on the issue, but GitHub has the
+//      record all the same: when the label was last added, and that neither the spec writer nor the planner has
+//      commented since. The watcher reports just that as a stalled spec after 6 hours (scripts/pc/health/stuck.js
+//      stalledSpec). `gate.js held-plan-sweep`, hourly and model-free next to the default-plan sweep, starts it.
+
+// The labels that ask for a run, and the role spec-plan.yml gives each. `needs-replan` is read only to see that a
+// re-plan was asked for last: a re-plan is never held (planPauseDecision), so it is never the sweep's to start.
+const HELD_PLAN_ROLES = { 'needs-spec': 'spec', 'spec-approved': 'plan' };
+const HELD_PLAN_REPLAN = 'needs-replan';
+// An item that waits for Delmar, and one whose plan exists (the spec labels stay on it): neither waits for a spec or
+// plan run. The watcher's own lists (stuck.js ASK_LABELS and PAST_PLAN, which a rendered project can't import);
+// scripts/team/project-pause.test.js keeps the two identical.
+const HELD_PLAN_ASK_LABELS = ['needs-human', 'status:awaiting-human'];
+const HELD_PLAN_PAST_LABELS = ['status:planned', 'status:in-progress', 'status:in-review', 'status:cooling', 'status:merging', 'status:releasing', 'status:done'];
+// Whose comment answers a request: the spec writer's (a spec, or its question) and the planner's. Nobody else's: the
+// orchestrator's own hand-off on a held issue ("the project is paused") must not hide the request.
+const HELD_PLAN_REPLY_BOTS = ['clawworks-spec-writer[bot]', 'clawworks-planner[bot]'];
+// How old a label is before the sweep takes it. Its own run may still be going: 5 minutes of route and 30 of agent by
+// spec-plan.yml's timeouts, and a wait for a runner before each. Two hours is past that, and under the watcher's 6
+// (stuck.js specStalledHours), so the sweep starts a held request before a stalled-spec report would name it.
+const HELD_PLAN_MIN_HOURS = 2;
+// The one-run claim, by label event: the gate bot posts it before the dispatch (gate.js markThenDispatch).
+const HELD_PLAN_MARKER = (eventId) => `<!-- held-plan:${String(eventId).replace(/\D/g, '')} -->`;
+
+/**
+ * Why this issue's labels alone say it waits for no spec or plan run, or '' when they don't settle it: it carries
+ * neither label of HELD_PLAN_ROLES, it waits for Delmar, or its plan exists. gate.js asks this before it spends a
+ * read on the issue's events and comments.
+ */
+function heldPlanLabels(labels = []) {
+  const ns = (Array.isArray(labels) ? labels : []).map((l) => (typeof l === 'string' ? l : l && l.name)).filter(Boolean);
+  if (!Object.keys(HELD_PLAN_ROLES).some((l) => ns.includes(l))) return 'it has no needs-spec and no spec-approved label';
+  const ask = ns.filter((l) => HELD_PLAN_ASK_LABELS.includes(l));
+  if (ask.length) return `it waits for Delmar (${ask.join(', ')})`;
+  const past = ns.filter((l) => HELD_PLAN_PAST_LABELS.includes(l));
+  if (past.length) return `its plan exists (${past.join(', ')})`;
+  return '';
+}
+
+/**
+ * Does the hourly sweep start a spec or plan run for this open issue (#2204)? labels: the issue's; events: its
+ * events as the API lists them ({ id, event, label: { name }, actor: { login }, created_at }); comments: [{ login,
+ * body, at }], at being created_at; now: a Date or milliseconds. The first rule that matches:
+ *  1. the labels settle it (heldPlanLabels) → no;
+ *  2. its request is the label added last, by its newest `labeled` event, among needs-spec, spec-approved and
+ *     needs-replan that are on the issue now. None read, or one whose time or id can't be read → no. A re-plan → no:
+ *     a re-plan is never held;
+ *  3. a `spec-approved` whose label event is not the owner's → no. A dispatch with role=plan skips the route's
+ *     sender, level and TIER checks (spec-check), so the sweep takes only the approval the route takes unchecked;
+ *  4. the label is younger than HELD_PLAN_MIN_HOURS, or the clock can't be read → no: its own run may be going;
+ *  5. the spec writer or the planner has commented since the label (a comment of theirs with no readable time
+ *     counts) → no: the request was answered;
+ *  6. the gate bot's claim for this label event is there → no: the sweep started it already. For a plan, so does a
+ *     default-plan claim since the label: the default-plan sweep or the route started that planner;
+ *  7. otherwise → start, with the role of HELD_PLAN_ROLES.
+ * Returns { start, role, event, why }; event is { id, label, actor, at } once rule 2 has found it. It can't tell a
+ * request the pause held from one whose run died with no comment, and starts both: once per label event.
+ */
+function heldPlanDecision({ labels = [], events = [], comments = [], now = Date.now() } = {}, owner = OWNER) {
+  const no = (why, event = null) => ({ start: false, role: null, event, why });
+  const settled = heldPlanLabels(labels);
+  if (settled) return no(settled);
+  const ns = (Array.isArray(labels) ? labels : []).map((l) => (typeof l === 'string' ? l : l && l.name)).filter(Boolean);
+  const asked = [...Object.keys(HELD_PLAN_ROLES), HELD_PLAN_REPLAN].filter((l) => ns.includes(l));
+  let last = null;
+  for (const e of Array.isArray(events) ? events : []) {
+    if (!e || e.event !== 'labeled' || !e.label || !asked.includes(e.label.name)) continue;
+    const at = Date.parse(e.created_at);
+    if (Number.isNaN(at)) return no(`the time of its ${e.label.name} label event is unreadable`);
+    if (!last || at >= last.at) last = { id: e.id, label: e.label.name, actor: (e.actor && e.actor.login) || '', at };
+  }
+  if (!last) return no('no label event was read for its request');
+  if (last.label === HELD_PLAN_REPLAN) return no('a re-plan was asked for last, and a re-plan is never held', last);
+  if (!Number.isInteger(last.id) || last.id <= 0) return no(`its ${last.label} label event has no id to claim`, last);
+  const role = HELD_PLAN_ROLES[last.label];
+  if (role === 'plan' && last.actor !== owner) return no(`spec-approved was added by ${last.actor || 'an unknown actor'}, not by ${owner}: only spec-plan's route judges that approval`, last);
+  const t = now instanceof Date ? now.getTime() : Number(now);
+  if (!(t - last.at >= HELD_PLAN_MIN_HOURS * 3600e3)) return no(`${last.label} was added under ${HELD_PLAN_MIN_HOURS} hours ago, so its own run may still be going`, last);
+  const cs = (Array.isArray(comments) ? comments : []).filter(Boolean);
+  const since = (c) => { const at = Date.parse(c.at); return Number.isNaN(at) || at > last.at; };
+  const text = (c) => String(c.body || '');
+  const reply = cs.find((c) => HELD_PLAN_REPLY_BOTS.includes(c.login) && since(c));
+  if (reply) return no(`${reply.login} has commented since ${last.label} was added`, last);
+  if (cs.some((c) => c.login === GATE_BOT && text(c).includes(HELD_PLAN_MARKER(last.id)))) return no(`the sweep already started a run for this ${last.label}`, last);
+  if (role === 'plan' && cs.some((c) => c.login === GATE_BOT && /<!-- default-plan:\d+ -->/.test(text(c)) && since(c))) return no('its planner was started for an ask default since the approval', last);
+  return { start: true, role, event: last, why: '`' + last.label + '` was added at ' + new Date(last.at).toISOString() + ' and neither the spec writer nor the planner has answered it' };
+}
+
 // ---------------------------------------------------------------- publishing
 
 /** Implementers may never change these (spec §8.1); A10 proposals may, except `.github/`. */
@@ -1485,8 +1609,9 @@ function templateChain(compare, baseSrc, src, limit) {
  * `p`: { number, merged_by, head_sha, statuses }, with `statuses` the rows of GET /commits/<head_sha>/statuses, or
  * anything but an array when they were not read. Pure. Returns { ok, why }.
  * Known limit: a workflow in the template can post a status as the gate bot (templatechecks.js judges the workflow
- * runs instead, but GitHub empties a run's PR list once the PR is merged). So this is never an approval: a render
- * that needs it is held for the owner's own approval of the head, at every tier (tierApprovalStatus).
+ * runs instead, but GitHub empties a run's PR list once the PR is merged). So this alone is never an approval: a merge
+ * on green carries his approval only as the build of a core spec he approved (templateSpecMerge, #2281), and a render
+ * with any other is held for the owner's own approval of the head, at every tier (tierApprovalStatus).
  */
 const TEMPLATE_GREEN_STATUSES = ['security', 'template-review'];
 function templateMergeGreen(p, mergeBot = MERGE_BOT) {
@@ -1501,6 +1626,182 @@ function templateMergeGreen(p, mergeBot = MERGE_BOT) {
   return { ok: true, why: `merged on green by ${mergeBot}` };
 }
 
+// ---- #2281: a merge on green that carries the owner's approval (Delmar, 2026-12-20: "A")
+// Every daily re-render waited for Delmar (5 at once on 2026-12-20, one per project; blackjack#319: "template #2127
+// and 15 more merged on green, not by @delmarolivier"): since #1812 most template work merges on green, and a range
+// with any merge on green was held. His decision: a merge on green counts as his approval of the template when it
+// merged by the spec route as merge on green requires. This builds the half of it that rests on an approval he gave:
+// the build of a core spec, which merge-green.yml merges only after specgate.js has checked his approval of that
+// spec, and whose spec commit carries the record of it. A spec off the core merges there with no approval of his, so
+// it never counts here (A7 sec-1 on #2288 and on #2310, the two earlier builds, which counted it: files under team/
+// that are off the boundary, and every change's fragment, reach each project, and `template-render` success counts
+// there as his approval; REQ-GATE-1, REQ-ROLE-4). A project's tokens read the template's contents, pull requests and
+// statuses, and nothing else (no issue events, no workflow runs), so the rule is what those can show
+// (templateSpecMerge). The names below are copies of scripts/team/specgate.js's and designspec.js's, which a rendered
+// project does not have; scripts/team/render-trust.test.js keeps them in step.
+const SPEC_BUILD_BRANCH = /^a10t\/issue-(\d{1,7})$/;                          // specgate.js ownFixOf
+const SPEC_BUILDER = /^(?:app\/)?clawworks-template-improver(?:\[bot\])?$/;   // specgate.js IMPROVER_LOGIN
+const BUILD_SPEC_TRAILER = /^Build-spec:[ \t]*(.*?)[ \t]*$/gm;                // specgate.js TRAILER_RE
+const SPEC_APPROVED = 'spec-approved';                                        // specgate.js APPROVED: the status spec-approval.yml posts
+const SPEC_APPROVED_BY = /^Approved by (\S+) at \S+ run:([1-9]\d{0,15}) event:[1-9]\d{0,15}$/;   // specgate.js approvalStatus's description
+const TEMPLATE_BOUNDARY_FILE = 'scripts/team/boundary.json';                  // the template's trust boundary list
+const TEMPLATE_SPEC_FILE = 'spec.md';                                         // designspec.js SPEC_FILE
+const SPEC_FILE_CAP = 300;                                                    // a compare lists at most this many files
+
+/** Every `Build-spec:` trailer value in a commit message, as written (specgate.js trailersOf). */
+const templateBuildTrailers = (message) => [...String(message || '').replace(/\r/g, '').matchAll(BUILD_SPEC_TRAILER)].map((m) => m[1]);
+
+/**
+ * The template's trust boundary as a spec build is judged by, from boundary.json's text: { res, specMergeCore }, or
+ * null for anything that is not one (the caller then counts nothing). res: its `paths`, and its `core` once it has
+ * one (mergegreen.js specRoute calls a spec path on either core); specMergeCore: whether a core spec could merge on
+ * green at all.
+ */
+function templateBoundary(text) {
+  if (typeof text !== 'string') return null;
+  let b;
+  try { b = JSON.parse(text); } catch { return null; }
+  const globs = (x) => Array.isArray(x) && x.every((g) => typeof g === 'string' && g);
+  if (!b || typeof b !== 'object' || !globs(b.paths) || !b.paths.length) return null;
+  if (b.core !== undefined && !globs(b.core)) return null;
+  return { res: [...new Set([...b.paths, ...(b.core || [])])].map(globToRegExp), specMergeCore: b.specMergeCore === true };
+}
+
+/**
+ * The files of a merge that are on the core: each one a boundary glob matches. files: the rows of the compare of the
+ * merge's first parent with it; boundary: templateBoundary's. A spec that edits such a file is one merge on green
+ * takes only with the owner's approval (mergegreen.js specRoute), and a spec build is exactly its spec, so a hit here
+ * means the template checked his approval before it merged. Pure. Returns the hits; none means off the core, as far
+ * as this reads (a spec off the boundary that says a rule can't be overridden is core there and not here: it holds).
+ */
+const templateCoreHits = (files, boundary) => files.map((f) => String(f.filename)).filter((name) => boundary.res.some((re) => re.test(name)));
+
+/**
+ * The issue a build spec is for and the paths it edits, from spec.md's text as designspec.js renderSpec writes it: its
+ * first line `# Build spec`, then `Issue: <n>`, and every `### Edit <k>: <path>` heading outside a fenced block (an
+ * edit's own text is between fences that its text can't close, so a heading quoted there is never read as a path).
+ * Not the parser (a rendered project has no designspec.js); render-trust.test.js holds the two to the same paths.
+ * Returns { issue, paths }, or null when the text is no build spec or a block never closes.
+ */
+function templateSpecHead(text) {
+  if (typeof text !== 'string') return null;
+  const lines = text.split('\n').map((l) => l.replace(/\r$/, ''));
+  const body = lines.filter((l) => l !== '');
+  const m = body[0] === '# Build spec' ? /^Issue: ([1-9]\d{0,6})$/.exec(body[1] || '') : null;
+  if (!m) return null;
+  const paths = new Set();
+  for (let i = 0; i < lines.length; i++) {
+    if (/^`{3,}$/.test(lines[i])) {
+      const end = lines.indexOf(lines[i], i + 1);
+      if (end < 0) return null;
+      i = end;
+      continue;
+    }
+    const e = /^### Edit \d{1,4}: (\S+)(?: \(new file\))?$/.exec(lines[i]);
+    if (e) paths.add(e[1]);
+  }
+  return { issue: Number(m[1]), paths: [...paths] };
+}
+
+/**
+ * Does the spec's commit carry the owner's approval, as far as a project can read it (#2281)? statuses: the rows of
+ * GET /commits/<spec sha>/statuses; mergedAt: when the build's PR merged. The newest `spec-approved` status the gate
+ * bot set at or before the merge must be a success whose description names the owner, a run and a label event, as
+ * specgate.js approvalStatus writes it, and whose target_url is that run of the template. Of two set in the same
+ * second, one that is not a success decides, and a row with no readable time refuses (fail closed). A status set
+ * after the merge is not read: the approval is judged as it stood then. Returns '' or why not.
+ */
+function templateSpecApproval(statuses, { owner = OWNER, template = '', mergedAt } = {}) {
+  if (!Array.isArray(statuses)) return 'the statuses of its spec were not read';
+  const merged = Date.parse(String(mergedAt || ''));
+  if (!Number.isFinite(merged)) return 'its merge time could not be read';
+  const when = (s) => Date.parse(String(s.created_at || ''));
+  const rows = statuses.filter((s) => s && typeof s === 'object' && s.context === SPEC_APPROVED && s.creator && s.creator.login === GATE_BOT);
+  if (!rows.every((s) => Number.isFinite(when(s)))) return `a \`${SPEC_APPROVED}\` status on its spec has no readable time`;
+  const then = rows.filter((s) => when(s) <= merged);
+  if (!then.length) return `its spec had no \`${SPEC_APPROVED}\` status from ${GATE_BOT} when it merged`;
+  const newest = Math.max(...then.map(when));
+  const last = then.filter((s) => when(s) === newest);
+  const st = last.find((s) => s.state !== 'success') || last[0];
+  if (st.state !== 'success') return `the newest \`${SPEC_APPROVED}\` status on its spec when it merged was ${JSON.stringify(String(st.state))}`;
+  const m = SPEC_APPROVED_BY.exec(String(st.description || ''));
+  if (!m || m[1] !== owner) return `the \`${SPEC_APPROVED}\` status on its spec does not record @${owner}'s approval, a run and a label event`;
+  if (st.target_url !== `https://github.com/${template}/actions/runs/${m[2]}`) return `the \`${SPEC_APPROVED}\` status on its spec does not link the run it names`;
+  return '';
+}
+
+/**
+ * Is a merge on green a spec build, and does it change the core (#2281)? b: what gate.js read of it: { head_ref,
+ * head_repo, user } from pulls/N, `commits` (each commit's message, from pulls/N/commits), `files` (the rows of the
+ * compare of its first parent with it) and `boundary` (boundary.json's text at that first parent). template: the
+ * template's `owner/repo`. A spec build is the template improver's own `a10t/issue-<n>` PR from the template itself
+ * (specgate.js ownFixOf), with exactly one commit that names one build spec, and it only adds or modifies files (a
+ * spec can't rename or remove one). Pure. Returns { ok: false, why }, or { ok: true, issue, spec, core, hits,
+ * specMergeCore }: spec is the sha its trailer names, hits what of the core it changed (templateCoreHits), and
+ * specMergeCore whether the list let a core spec merge on green then. gate.js reads the spec and its statuses only
+ * when all three hold.
+ */
+function templateSpecBuild(b, template = '') {
+  const no = (why) => ({ ok: false, why });
+  if (!b || typeof b !== 'object') return no('what it built was not read');
+  if (!/^[\w.-]+\/[\w.-]+$/.test(String(template))) return no('the template repository was not given');
+  const m = SPEC_BUILD_BRANCH.exec(String(b.head_ref || ''));
+  const issue = m ? Number(m[1]) : 0;
+  if (issue < 1 || b.head_repo !== template || !SPEC_BUILDER.test(String(b.user || ''))) return no("it is not the template improver's own `a10t/issue-<n>` PR, so it is no spec build");
+  if (!Array.isArray(b.commits) || b.commits.length !== 1) return no(`it has ${Array.isArray(b.commits) ? b.commits.length : 'no readable'} commits, not the one commit of a spec build`);
+  const trailers = templateBuildTrailers(b.commits[0]);
+  if (trailers.length !== 1 || !/^[0-9a-f]{40}$/.test(trailers[0])) return no('its commit does not name exactly one build spec (a `Build-spec:` trailer with a commit sha)');
+  const files = b.files;
+  if (!Array.isArray(files) || !files.length || files.length >= SPEC_FILE_CAP || !files.every((f) => f && typeof f.filename === 'string' && f.filename)) return no('the files it changed could not be read whole');
+  const moved = files.find((f) => f.previous_filename || (f.status !== 'added' && f.status !== 'modified'));
+  if (moved) return no(`it does more than add or modify ${moved.filename}, which no spec build does`);
+  const boundary = templateBoundary(b.boundary);
+  if (!boundary) return no('the trust boundary list at its first parent could not be read');
+  const hits = templateCoreHits(files, boundary);
+  return { ok: true, issue, spec: trailers[0], core: hits.length > 0, hits, specMergeCore: boundary.specMergeCore };
+}
+
+/**
+ * #2281: does a verified merge on green carry the owner's approval of the template, as the spec route gave it?
+ * p.build: templateSpecBuild's facts, and for the build of a core spec `spec` (spec.md's text at the commit the
+ * trailer names), `statuses` (that commit's) and `merged_at` (the PR's). All of these must hold:
+ *  - it is a spec build (templateSpecBuild);
+ *  - it changes the core, and the boundary list at its first parent let a core spec merge on green
+ *    (`specMergeCore`): then merge-green.yml merged it only after specgate.js had checked his approval of the spec
+ *    (his `spec-approved` label, the pointer marker, the run that recorded it), so the merge itself is evidence of it;
+ *  - its spec is a build spec for the PR's issue that edits every file the merge changed (templateSpecHead);
+ *  - the spec's commit carries the record of his approval as it stood at the merge (templateSpecApproval).
+ * A spec build off the core never counts, whatever its spec's commit carries (A7 sec-1 on #2288 and on #2310): the
+ * template merges it with no approval of his and checks no label behind a status on it, and a render carries it into
+ * every project all the same (a file under team/ that is off the boundary, and every change's fragment, whose text
+ * goes into the rendered spec). Pure. Returns { ok, why }, with { issue, spec, core } once it is a spec build.
+ * Known limits. This is what a project's tokens can read, not the spec gate's whole rule: the label event and the
+ * run behind the status, the build commit's message and pusher, the spec's design reviews, and that the merge is the
+ * spec byte for byte were merge-green.yml's to check before it merged (specgate.js), and are not checked again. A
+ * workflow in the template can post a status as the gate bot, so the status is evidence on top of who merged and of
+ * what merge on green checks for a core spec (templateMergeGreen's limit), never proof alone. A core spec merged
+ * under a requirement approval (#1954) has no `spec-approved` status and holds the render, as does every spec off
+ * the core: both are parts left out of #2281.
+ */
+function templateSpecMerge(p, { owner = OWNER, template = '' } = {}) {
+  const b = p && p.build;
+  const sb = templateSpecBuild(b, template);
+  if (!sb.ok) return sb;
+  const s7 = sb.spec.slice(0, 7);
+  const said = { issue: sb.issue, spec: sb.spec, core: sb.core };
+  const no = (why) => ({ ok: false, ...said, why });
+  if (!sb.core) return no(`its spec ${s7} is off the core, so the template checked no approval of it before the merge`);
+  if (!sb.specMergeCore) return no('the template did not let a core spec merge on green then (boundary.json specMergeCore)');
+  const head = templateSpecHead(b.spec);
+  if (!head) return no(`its spec ${s7} could not be read`);
+  if (head.issue !== sb.issue) return no(`its spec ${s7} is for #${head.issue}, not #${sb.issue}`);
+  const off = b.files.find((f) => !head.paths.includes(f.filename));
+  if (off) return no(`its spec ${s7} does not edit ${off.filename}, which the merge changed`);
+  const why = templateSpecApproval(b.statuses, { owner, template, mergedAt: b.merged_at });
+  if (why) return no(why);
+  return { ok: true, ...said, why: `the build of #${sb.issue}'s core spec ${s7}, which @${owner} approved` };
+}
+
 /**
  * #1565: REQ-OPS-15 checked only the rendered head's merger, so once the merge App can merge (#1409) an App merge
  * mid-range would reach every project on the approval of a later commit Delmar merged. Every merge on the
@@ -1509,15 +1810,18 @@ function templateMergeGreen(p, mergeBot = MERGE_BOT) {
  * committer is never read (they can be set to anything). A merged PR's own branch commits are off the chain and its
  * merge commit stands for them. `prs`: sha -> { number, merged_by, merge_commit_sha, head_sha, statuses } or null.
  * Returns { ok, why }:
- *  - ok and not `held`: every merge is the owner's, so an exact render carries his template approval;
- *  - ok and `held`: every merge that isn't his is a verified green merge on green (`green`: their PR numbers). The
- *    code passed the template's reviews but he approved none of it: gate.js passes an exact render's reviews, fails
- *    template-render, and the head waits for his own approval at any tier;
+ *  - ok and not `held`: every merge is the owner's, or a verified green merge on green that carries his approval as
+ *    the build of a core spec he approved (`counted`: their PR numbers; templateSpecMerge, #2281, from each row's
+ *    `build` and `template`, the template's `owner/repo`), so an exact render carries his template approval;
+ *  - ok and `held`: every merge that isn't his is a verified green merge on green (`green`: their PR numbers), and at
+ *    least one of them carries no approval of his (`holding`: their PR numbers; `counted`: the ones that do). The
+ *    code passed the template's reviews but he approved not all of it: gate.js passes an exact render's reviews,
+ *    fails template-render, and the head waits for his own approval at any tier;
  *  - not ok: the range is not known to be reviewed template code, and the gate fails it outright. That is a merge by
  *    anyone else, a merge-App merge whose head lacks a green status (or whose statuses were not read), a commit with
  *    no PR, a base off the chain, a truncated compare (one page, no pagination) or more than `maxMerges` merges.
  */
-function templateRangeTrust({ baseSrc, src, compare, prs, owner, maxMerges = 30, mergeBot = MERGE_BOT }) {
+function templateRangeTrust({ baseSrc, src, compare, prs, owner, maxMerges = 30, mergeBot = MERGE_BOT, template = '' }) {
   const commits = (compare && compare.commits) || [];
   if (typeof (compare && compare.total_commits) !== 'number' || commits.length < compare.total_commits) {
     return { ok: false, why: `the template range ${String(baseSrc).slice(0, 7)}...${String(src).slice(0, 7)} is too long to check on one page` };
@@ -1525,7 +1829,7 @@ function templateRangeTrust({ baseSrc, src, compare, prs, owner, maxMerges = 30,
   const walk = templateChain(compare, baseSrc, src, maxMerges + 1);
   if (walk.chain.length > maxMerges) return { ok: false, why: `more than ${maxMerges} template merges since the base's ${String(baseSrc).slice(0, 7)}: too many to check` };
   if (!walk.reached) return { ok: false, why: `the base's template ${String(baseSrc).slice(0, 7)} is not on the first-parent chain of ${String(src).slice(0, 7)}` };
-  const green = [];
+  const green = [], counted = [], holding = [];
   for (const c of walk.chain) {
     const p = (prs || {})[c];
     if (!p) return { ok: false, why: `template ${c.slice(0, 7)}, in the rendered range, is not the merge of a template PR` };
@@ -1534,12 +1838,21 @@ function templateRangeTrust({ baseSrc, src, compare, prs, owner, maxMerges = 30,
     const g = templateMergeGreen(p, mergeBot);
     if (!g.ok) return { ok: false, why: `template #${p.number} (${c.slice(0, 7)}), in the rendered range, is not @${owner}'s merge or a verified merge on green: ${g.why}` };
     green.push(p.number);
+    // #2281: a verified merge on green carries his approval only as the build of a core spec he approved; any other
+    // holds the render, as every merge on green did before.
+    const s = templateSpecMerge(p, { owner, template });
+    if (s.ok) counted.push(p.number); else holding.push({ number: p.number, why: s.why });
   }
-  if (green.length) {
-    return { ok: true, held: true, merges: walk.chain.length, green,
-      why: `template #${green[0]}${green.length > 1 ? ` and ${green.length - 1} more` : ''} merged on green, not by @${owner}` };
+  const merges = walk.chain.length;
+  if (holding.length) {
+    return { ok: true, held: true, merges, green, counted, holding: holding.map((h) => h.number),
+      why: `template #${holding[0].number}${holding.length > 1 ? ` and ${holding.length - 1} more` : ''} merged on green without @${owner}'s approval on record: ${holding[0].why}` };
   }
-  return { ok: true, held: false, why: `${walk.chain.length} template merge(s) since the base, all by @${owner}`, merges: walk.chain.length };
+  if (counted.length) {
+    return { ok: true, held: false, merges, green, counted,
+      why: `${merges} template merge(s) since the base: ${merges - counted.length} by @${owner}, ${counted.length} on green as builds of core specs he approved` };
+  }
+  return { ok: true, held: false, why: `${merges} template merge(s) since the base, all by @${owner}`, merges };
 }
 
 /**
@@ -2185,10 +2498,11 @@ module.exports = {
   OWNER, GATE_BOT, MERGE_BOT, REQUIRED_STATUSES, REQUIRED_CHECK,
   parseRiskRules, globToRegExp, tierForPath, riskFloor, effectiveTier,
   parseAutonomyLevel, effectiveLevel, requiredApprovals,
-  ownerApproval, ownerReviewAction, templateApproval, headApproval, tierApprovalStatus, qaLine, closingIssues, qaDispatchDecision, coolingStatus, gitBlobSha, renderMatch, renderDirection, templateChain, templateRangeTrust, templateMergeGreen, TEMPLATE_GREEN_STATUSES, RENDER_BRANCH_PREFIX, renderBranch, waiverCarries,
+  ownerApproval, ownerReviewAction, templateApproval, headApproval, tierApprovalStatus, qaLine, closingIssues, qaDispatchDecision, coolingStatus, gitBlobSha, renderMatch, renderDirection, templateChain, templateRangeTrust, templateMergeGreen, TEMPLATE_GREEN_STATUSES, templateSpecMerge, templateSpecBuild, templateSpecApproval, templateSpecHead, templateCoreHits, templateBoundary, templateBuildTrailers, SPEC_BUILD_BRANCH, SPEC_BUILDER, SPEC_APPROVED, TEMPLATE_BOUNDARY_FILE, TEMPLATE_SPEC_FILE, RENDER_BRANCH_PREFIX, renderBranch, waiverCarries,
   parseWaiveCommands, securityMarker, readSecurityMarker, uniqueFindingIds, inert, securityWaiverState,
   trustedStatuses, fixRoundFrom, FIX_ROUND_MARKER, fixRoundClaimWinner, claimRunLine, claimIsRun, runClaims, fromGateBot, roundCapPlan, roundCapFindings, QA_FIX_MARKER, QA_STUCK_MARKER, QA_LINE_REPLAN_MARKER, ownerChangesPlan, OWNER_CHANGES_MARKER, ROUND_CAP_MARKER, sourceLine, qaCoveredPrs, runnerLost, qaRetryAction, qaReportPlan, qaFence, qaOutputTail, qaSummaryFiles, qaSummaryBlocks, qaSummariesSection, releaseRetryAction, mergeVerdict, guardCommits, guardVerdict, guardPrNumber, revertTrailer, GUARD_MARKER, guardActiveFor,
-  pauseSetting, pauseRunInputs, sliceParent, pauseDecision, PAUSE_EXEMPT_LABELS, PAUSE_STARTED_LABELS, PAUSE_REASONS,
+  pauseSetting, pauseRunInputs, sliceParent, pauseDecision, PAUSE_EXEMPT_LABELS, PAUSE_STARTED_LABELS, PAUSE_REASONS, PLAN_KINDS, planPauseDecision,
+  HELD_PLAN_ROLES, HELD_PLAN_ASK_LABELS, HELD_PLAN_PAST_LABELS, HELD_PLAN_REPLY_BOTS, HELD_PLAN_MIN_HOURS, HELD_PLAN_MARKER, heldPlanLabels, heldPlanDecision,
   ladderEvidence, failingTestLines, patchSize, coderStop, evidenceBlock,
   dublinHour, dublinDate, digestDue, decideFindings, applyRepro, carryOverRefusal, reviewRetryAction, ciRetryAction, modelNeverRan, parseLadderResume, MAX_NEVER_RAN, reviewRound, reviewedHead, roundKeepsPure, splitProposal, redactCredentials, a10ProposalOutcome, a10NothingPublished, A10_PUBLISHED_MARKER, templatePathFor, retargetPatch, declaredSpecTier, specApprovalDefaulted, specApprovalDefaultAsk, defaultPlanDecision, DEFAULT_PLAN_MARKER, isUsageLimited, execMessages, metricsRecord, metricsNotice, deniedTools, finalResult, nextRung, POLICY_RE, changedPaths, policyViolations, slicePolicyCheck, sliceConsoleReason, SLICE_CONSOLE_REASONS, sliceCheckResult, sliceCheckActions, SLICE_CHECK_BOTS, CODER_BOTS, fixRoundRefusal, supersededSlicePrs, closeSuperseded, parseManualChecks, owedNoteChecks, owedChecksFor, t3Verdict,
 };
