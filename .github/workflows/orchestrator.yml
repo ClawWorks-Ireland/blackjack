@@ -122,7 +122,7 @@ jobs:
             The digest is the open pinned issue labelled `digest`. ${{ steps.w.outputs.digest == 'true' && format('When you write it this run, replace its body and make its first line exactly `<!-- digest {0} -->` (that stamp is how the next run knows today''s digest is written).', steps.w.outputs.today) || 'Do not rewrite it this run; if you must edit it, keep its first line (the `<!-- digest … -->` stamp) unchanged.' }} Board status is tracked with `status:*` labels.
             If a throttled issue is open and a Claude run has succeeded since it was opened, close it with the throttled hours.
           claude_args: >-
-            --append-system-prompt-file .claude/agents/orchestrator.md --model opus --max-turns 60
+            --append-system-prompt-file .claude/agents/orchestrator.md --model claude-opus-5-6 --max-turns 60
             --allowedTools "Read,Grep,Glob,Bash(node scripts/gates/gate.js ladder-resume:*),Bash(node scripts/gates/gate.js slice-check:*),Bash(node scripts/gates/gate.js owed-checks:*),Bash(gh issue list:*),Bash(gh issue view:*),Bash(gh issue comment:*),Bash(gh issue edit:*),Bash(gh issue create:*),Bash(gh issue close:*),Bash(gh pr list:*),Bash(gh pr view:*),Bash(gh pr checks:*),Bash(gh run list:*),Bash(gh run view:*),Bash(gh label list:*),Bash(gh workflow run implement.yml:*),Bash(gh workflow run spec-plan.yml:*),Bash(gh api -X GET:*),Bash(node scripts/gates/gate.js level:*)"
             --disallowedTools "Read(~/actions-runner*/.credentials*),Read(~/actions-runner*/.runner),Read(~/actions-runner*/.env),Read(~/.claude/**),Read(//proc/**),Edit,Write,Bash(gh pr merge:*),Bash(gh pr review:*),Bash(git push:*),SendMessage,ListAgents"
       - name: Team metrics (REQ-OPS-14; no model, read by the health watcher)
@@ -134,7 +134,7 @@ jobs:
           TM_SUBJECT: "${{ github.event.issue.number || github.event.pull_request.number || '' }}"
           TM_SHA: ""
           TM_ATTEMPT: ""
-          TM_ARGS: "opus"
+          TM_ARGS: "claude-opus-5-6"
         run: node scripts/gates/gate.js metrics --file "$TM_FILE"
       - name: Make sure today's digest is stamped (fixed step, no model), so it is written once a day
         if: steps.w.outputs.digest == 'true' && steps.claude.outcome == 'success'
@@ -176,3 +176,10 @@ jobs:
       - if: success() || failure()
         env: { GITHUB_TOKEN: "${{ github.token }}" }
         run: node scripts/gates/gate.js default-plan-sweep
+      # A `needs-spec`, or Delmar's own `spec-approved`, added while the project was paused started no run (spec-plan's
+      # route held it, REQ-FLOW-13) and gets no new label event. Start its spec writer or its planner, once per label
+      # event, when neither has answered it for 2 hours (#2204; lib.js heldPlanDecision). No model. Runs even if a
+      # step above failed.
+      - if: success() || failure()
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: node scripts/gates/gate.js held-plan-sweep
