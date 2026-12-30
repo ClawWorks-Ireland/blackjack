@@ -302,7 +302,7 @@ jobs:
             ${{ needs.gate.outputs.source_repo != '' && format('The slice names Source: {0}@{1}. That commit is in {2}/source/{0}/, outside your workspace: read it, copy what the slice asks for into the workspace, and never edit it.', needs.gate.outputs.source_repo, needs.gate.outputs.source_sha, runner.temp) || '' }}
             Commit your change locally; do not push.
           claude_args: >-
-            --append-system-prompt-file .claude/agents/claude-implementer.md --model sonnet ${{ (inputs.attempt == '2' || inputs.pr != '' || inputs.handoff_run != '') && '--effort high --advisor opus' || '' }} --max-turns 80 ${{ needs.gate.outputs.source_repo != '' && format('--add-dir {0}/source', runner.temp) || '' }}
+            --append-system-prompt-file .claude/agents/claude-implementer.md --model claude-sonnet-5-6 ${{ (inputs.attempt == '2' || inputs.pr != '' || inputs.handoff_run != '') && '--effort high --advisor claude-opus-5-6' || '' }} --max-turns 80 ${{ needs.gate.outputs.source_repo != '' && format('--add-dir {0}/source', runner.temp) || '' }}
             --allowedTools "Read,Grep,Glob,Edit,Write,Bash(npm test:*),Bash(node --test:*),Bash(node macos/scripts/embed-engine.js:*),Bash(git status:*),Bash(git diff:*),Bash(git add:*),Bash(git commit:*),Bash(git log:*),Bash(gh issue view:*),Bash(gh pr view:*)"
             --disallowedTools "Read(~/actions-runner*/.credentials*),Read(~/actions-runner*/.runner),Read(~/actions-runner*/.env),Read(~/.claude/**),Read(//proc/**),Bash(git push:*),Bash(gh pr merge:*),Bash(gh pr review:*),Bash(gh api:*),SendMessage,ListAgents"
       - name: Team metrics (REQ-OPS-14; no model, read by the health watcher)
@@ -314,7 +314,7 @@ jobs:
           TM_SUBJECT: "${{ inputs.issue }}"
           TM_SHA: ""
           TM_ATTEMPT: "${{ inputs.attempt }}"
-          TM_ARGS: "sonnet ${{ (inputs.attempt == '2' || inputs.pr != '' || inputs.handoff_run != '') && '--effort high --advisor opus' || '' }}"
+          TM_ARGS: "claude-sonnet-5-6 ${{ (inputs.attempt == '2' || inputs.pr != '' || inputs.handoff_run != '') && '--effort high --advisor claude-opus-5-6' || '' }}"
         run: node "$RUNNER_TEMP/frozen/scripts/gates/gate.js" metrics --file "$TM_FILE"   # the copy frozen before the model started
       - name: Attempt = implement + full suite; no policy paths
         id: t
@@ -403,7 +403,7 @@ jobs:
             Read the slice with `gh issue view ${{ env.ISSUE }}`. You have no context from the implementer (REQ-ROLE-2).
             ${{ needs.gate.outputs.source_repo != '' && format('The slice names Source: {0}@{1}. That commit is in {2}/source/{0}/, outside this checkout: read it there to check the port, and read nothing else outside the checkout.', needs.gate.outputs.source_repo, needs.gate.outputs.source_sha, runner.temp) || 'Read, Grep and Glob only inside this checkout: a path outside it is refused.' }}
           claude_args: >-
-            --append-system-prompt-file .claude/agents/self-verifier.md --model sonnet ${{ (inputs.attempt == '2' || inputs.pr != '' || inputs.handoff_run != '') && '--effort high --advisor opus' || '' }} --max-turns 40 ${{ needs.gate.outputs.source_repo != '' && format('--add-dir {0}/source', runner.temp) || '' }}
+            --append-system-prompt-file .claude/agents/self-verifier.md --model claude-sonnet-5-6 ${{ (inputs.attempt == '2' || inputs.pr != '' || inputs.handoff_run != '') && '--effort high --advisor claude-opus-5-6' || '' }} --max-turns 40 ${{ needs.gate.outputs.source_repo != '' && format('--add-dir {0}/source', runner.temp) || '' }}
             --allowedTools "Read,Grep,Glob,Bash(npm test:*),Bash(node --test:*),Bash(git diff:*),Bash(git log:*),Bash(gh issue view:*)"
             --disallowedTools "Read(~/actions-runner*/.credentials*),Read(~/actions-runner*/.runner),Read(~/actions-runner*/.env),Read(~/.claude/**),Read(//proc/**),Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch,Task,Bash(git push:*),Bash(git commit:*),SendMessage,ListAgents"
             --json-schema '${{ steps.s.outputs.schema }}'
@@ -416,7 +416,7 @@ jobs:
           TM_SUBJECT: "${{ inputs.issue }}"
           TM_SHA: ""
           TM_ATTEMPT: "${{ inputs.attempt }}"
-          TM_ARGS: "sonnet ${{ (inputs.attempt == '2' || inputs.pr != '' || inputs.handoff_run != '') && '--effort high --advisor opus' || '' }}"
+          TM_ARGS: "claude-sonnet-5-6 ${{ (inputs.attempt == '2' || inputs.pr != '' || inputs.handoff_run != '') && '--effort high --advisor claude-opus-5-6' || '' }}"
         run: node "$RUNNER_TEMP/frozen/scripts/gates/gate.js" metrics --file "$TM_FILE"   # the copy frozen before the model started
       - id: v
         env: { OUT: "${{ steps.claude.outputs.structured_output }}" }

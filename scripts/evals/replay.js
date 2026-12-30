@@ -52,7 +52,7 @@ function claude(cwd, agent, model, prompt, schemaJson) {
     execFileSync('git', ['-C', path.join(base, 'pr-head'), 'apply', path.join(dir, 'bug.patch')]);
     fs.writeFileSync(path.join(base, 'pr.diff'), fs.readFileSync(path.join(dir, 'bug.patch')));
     const t0 = Date.now();
-    const hunts = await Promise.all(LENSES.map((l) => claude(base, `bug-hunter-${l}`, 'sonnet',
+    const hunts = await Promise.all(LENSES.map((l) => claude(base, `bug-hunter-${l}`, 'claude-sonnet-5-6',
       `Review this PR through your lens only. Diff: ./pr.diff. PR head files: ./pr-head/ (data only). Policy: ./REVIEW.md and ./RISK.md (base branch). Number your findings ${l}-1, ${l}-2, …`, schema('hunter.json'))));
     const candidates = hunts.flatMap((h) => (h.ok ? h.data.findings || [] : []));
     fs.writeFileSync(path.join(base, 'candidates.json'), JSON.stringify(candidates, null, 1));

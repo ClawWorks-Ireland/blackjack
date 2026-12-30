@@ -34,6 +34,9 @@
  *   gate.js template-render --pr N            REQ-OPS-15: `template-render` status: is the PR exactly a render of an owner-merged template commit?
  *   gate.js slice-check --issue N [--apply]  REQ-FLOW-9: may this slice go to an implementer? ok=true | ok=false reason=policy|console-no-reason|no-files
  *   gate.js pause-check --issue N --run "attempt=A pr=P handoff_run=H retry=R pauses=K"   REQ-FLOW-13: may this implement run start while the project is paused? start=true|false reason=<word>
+ *   gate.js pause-check --issue N --plan new|replan   REQ-FLOW-13 (#2204): may a spec or plan run start on this issue while the project is paused? The same answer line
+ *   gate.js pause-check --issue N --run "..." --implementer local|claude --apply   REQ-FLOW-13 (#2388): the same question, and a run in flight is held and recorded on its slice (without --apply it starts, as before)
+ *   gate.js held-run-sweep [--dry]            REQ-FLOW-13 (#2388): start again the runs in flight a project pause held and recorded, once the project runs again
  *   gate.js metrics --file F                  REQ-OPS-14: print F's team-metrics notice (env TM_ROLE, TM_SUBJECT, TM_SHA, TM_ATTEMPT, TM_ARGS)
  *   gate.js a10-publish --dir out [--incident N]   publish A10's output folder (no model in this step)
  *   gate.js owner-unassign --issue N         unassign the owner once an issue's ask ends, if the console assigned him
@@ -774,6 +777,39 @@ commands['source-line'] = async () => {
   console.log(`repo=${s.repo}\nsha=${s.sha}`);
 };
 
+// A resume marker's values in the words implement.yml's gate hands a run's inputs to pause-check (lib.js
+// pauseRunInputs), so the pause is asked about the very run the marker would start (#2388).
+const resumeRun = (r) => `attempt=${r.attempt} pr=${r.pr} handoff_run=${r.handoff_run} retry=${r.retry} pauses=${r.pauses}`;
+// Dispatch the attempt a resume marker records, then take `ladder-paused` off: the label says a run still waits.
+async function resumeLadder(n, r) {
+  await gh('POST', repo('/actions/workflows/implement.yml/dispatches'), { ref: 'main',
+    inputs: { issue: String(n), implementer: r.implementer, attempt: r.attempt, pr: r.pr, handoff_run: r.handoff_run, retry: r.retry, pauses: r.pauses } });
+  await gh('DELETE', repo(`/issues/${n}/labels/ladder-paused`));
+}
+// #2388: what ladder-resume and the held-run sweep both do with a record that may start, by the PR it names (lib.js
+// resumePrAction). The template review's rev-1 on #2504: a usage limit's fix round was dispatched on resume while the
+// watcher still had its PR closed for the pause (#2287); the gate refused it ("PR is not open"), the label was gone,
+// and the fix round of that head was already claimed, so nothing restarted it. So a run that names a PR is
+// dispatched only when that PR is open; while the console App has it closed the record waits, label and all; and when
+// it is merged, gone or was closed by anyone else the record ends. The PR is read as the issues API gives it (it
+// names who closed it). Only one that isn't there (404, 410) counts as gone; any other error throws, since a failed
+// read is never an answer. Dropped (rev-2 on #2504): the reason goes on the slice first and the label comes off
+// second. The label is the record, so a comment that fails leaves the slice listed and the next run posts it; if the
+// label can't be taken off, the next run posts the reason a second time. --dry prints and does nothing.
+async function resumeRecorded(n, r) {
+  let pr;
+  if (r.pr) {
+    try { pr = await gh('GET', repo(`/issues/${r.pr}`)); } catch (e) { if (e.status !== 404 && e.status !== 410) throw e; pr = null; }
+  }
+  const d = G.resumePrAction(r, pr);
+  const what = `${r.implementer} ${r.pr ? `fix round on PR #${r.pr}` : `attempt ${r.attempt}`}`;
+  console.log(`#${n}: ${d.act}: ${d.why} (${what}, retry ${r.retry}, pauses ${r.pauses}, hand-off ${r.handoff_run || 'none'})${args.dry ? ' (dry run: nothing done)' : ''}`);
+  if (args.dry || d.act === 'wait') return;
+  if (d.act === 'resume') { await resumeLadder(n, r); return; }
+  await gh('POST', repo(`/issues/${n}/comments`), { body: `Paused attempt (REQ-FLOW-13): the ${what} recorded on this slice is not started again, because ${d.why}. \`ladder-paused\` comes off this slice.` });
+  await gh('DELETE', repo(`/issues/${n}/labels/ladder-paused`));
+}
+
 // Resume a paused ladder attempt (team v2.10.3; A7 sec-1 on blackjack#91). Deterministic, so a comment can't
 // steer it: only when no `throttled` issue is open and the issue is labelled `ladder-paused`, from the newest
 // marker written by the team (lib.js parseLadderResume validates author and values), then dispatch and unlabel.
@@ -785,11 +821,18 @@ commands['ladder-resume'] = async () => {
   if (issue.state !== 'open' || !(issue.labels || []).some((l) => l.name === 'ladder-paused')) { console.log(`#${n}: not a paused ladder attempt`); return; }
   const r = G.parseLadderResume(await all(repo(`/issues/${n}/comments`)));
   if (!r) { console.log(`#${n}: no valid resume marker from the team; leaving it for H`); return; }
-  console.log(`#${n}: resuming ${r.implementer} attempt ${r.attempt} (retry ${r.retry}, pauses ${r.pauses}, hand-off ${r.handoff_run || 'none'})`);
-  if (args.dry) return;
-  await gh('POST', repo('/actions/workflows/implement.yml/dispatches'), { ref: 'main',
-    inputs: { issue: String(n), implementer: r.implementer, attempt: r.attempt, pr: r.pr, handoff_run: r.handoff_run, retry: r.retry, pauses: r.pauses } });
-  await gh('DELETE', repo(`/issues/${n}/labels/ladder-paused`));
+  // #2388 (REQ-FLOW-13): a run the project pause held is the hourly held-run sweep's to start again, never this
+  // command's. Each record has one owner, so the orchestrator and the sweep can't both dispatch it.
+  if (r.held) { console.log(`#${n}: held by the project pause; the hourly held-run sweep resumes it (REQ-FLOW-13), not ladder-resume`); return; }
+  // And a usage limit's record is not resumed into a paused project. Design round 1 of #1949: resumed and then held
+  // at the gate, the slice had lost its label and nothing was left to restart it. The record stays, and this command
+  // resumes it once the overlay reads `paused: false`. Incident and security work is resumed as always (the design
+  // review's rev-1, round 2: this command is the only thing that restarts such an attempt). A project that isn't
+  // paused costs no read here.
+  const may = await runMayStart(G.pauseSetting(projectMd()), resumeRun(r), n, issue, true);
+  if (!may.start) { console.log(`#${n}: the project is paused (${may.reason}, REQ-FLOW-13), not resuming`); return; }
+  // A fix round starts only once its PR is open (resumeRecorded; the template review's rev-1 on #2504).
+  await resumeRecorded(n, r);
 };
 
 // CI or classify that failed on infrastructure (a job that never started, or lost its runner): re-run its failed
@@ -871,12 +914,89 @@ commands['default-plan-sweep'] = async () => {
       const comments = (await all(repo(`/issues/${it.number}/comments`))).map((c) => ({ id: c.id, login: c.user && c.user.login, body: c.body }));
       const d = G.defaultPlanDecision(it.labels || [], comments, defaultOverlay());
       if (!d.plan) continue;
+      // #2204 (REQ-FLOW-13): a paused project plans no new work. Asked before the claim: with the hold only in
+      // spec-plan's route, the claim would go up, the route would hold the run, and this default would never plan
+      // again. Held here, the default stays unclaimed and the first sweep after the pause plans it, once. Reads only;
+      // a read that fails counts this issue as failed, like any other error in this loop.
+      const may = await planMayStart(G.pauseSetting(projectMd()), 'new', it.number, it);
+      if (!may.start) { console.log(`#${it.number}: ${d.why}; held: the project is paused (${may.reason}, REQ-FLOW-13)`); continue; }
       console.log(`#${it.number}: ${d.why}; ${args.dry ? 'would dispatch' : 'dispatching'} the planner`);
       if (args.dry) continue;
       await markThenDispatch(it.number, defaultPlanBody(it.number, d.ask.id, 'the hourly default-plan sweep'), 'spec-plan.yml', { issue: String(it.number), role: 'plan' });
     } catch (e) { failed++; console.error(`#${it.number}: ${e.message}`); }
   }
   if (failed) throw new Error(`default-plan-sweep: ${failed} issue(s) failed; the next sweep retries them`);
+};
+
+// #2204 (REQ-FLOW-13; the design review's rev-1 on its spec): the requests a pause held, started again by code.
+// Model-free, run hourly by orchestrator.yml's qa-sweep job after the default-plan sweep. A label event is used up by
+// the run it starts, so a `needs-spec`, or Delmar's own `spec-approved`, that spec-plan's route held starts nothing
+// once the line reads `false`: only the orchestrator, a model, remembering to dispatch it would have. The hold writes
+// nothing, but GitHub has the record: when the label was last added, and that neither the spec writer nor the planner
+// has commented since (what the watcher reports as a stalled spec after 6 hours). lib.js heldPlanDecision reads it.
+// The claim goes up before the dispatch and comes down if the dispatch fails (markThenDispatch), so each label event
+// starts one run. While the project is paused nothing starts but incident and security work (planMayStart, asked
+// before the issue's events and comments are read), and nothing starts while a usage limit is open (REQ-CB-4): that
+// run would die with no comment and the label's one claim would be spent. A request whose own run died is started
+// the same way: the record can't tell the two apart, and it is the dispatch a stalled-spec report asks for.
+const heldPlanBody = (n, d) => `${G.HELD_PLAN_MARKER(d.event.id)}\nROLE: Orchestrator (A0)   ITEM: #${n}   RESULT: done\n` +
+  `WHAT CHANGED: ${d.why}, so the ${d.role === 'spec' ? 'spec writer' : 'planner'} starts (via the hourly held-plan sweep; REQ-FLOW-13, template #2204). A paused project holds such a request and leaves nothing on the issue.\n` +
+  `NEXT: ${d.role === 'spec' ? 'A1 Spec Writer: write the spec' : 'A2 Planner: plan the approved spec'}. This label starts no second run by the sweep.`;
+commands['held-plan-sweep'] = async () => {
+  if ((await all(repo('/issues?state=open&labels=throttled'))).length) { console.log('held-plan-sweep: a throttled issue is open; nothing started and nothing claimed'); return; }
+  const setting = G.pauseSetting(projectMd());
+  const seen = new Set();
+  let failed = 0;
+  for (const label of Object.keys(G.HELD_PLAN_ROLES)) {
+    for (const it of await all(repo(`/issues?state=open&labels=${label}`))) {
+      if (it.pull_request || seen.has(it.number)) continue;
+      seen.add(it.number);
+      if (G.heldPlanLabels(it.labels)) continue;   // it waits for Delmar, or its plan exists: no read is spent on it
+      try {
+        const may = await planMayStart(setting, 'new', it.number, it);
+        if (!may.start) { console.log(`#${it.number}: held: the project is paused (${may.reason}, REQ-FLOW-13)`); continue; }
+        const events = await all(repo(`/issues/${it.number}/events`));
+        const comments = (await all(repo(`/issues/${it.number}/comments`))).map((c) => ({ id: c.id, login: c.user && c.user.login, body: c.body, at: c.created_at }));
+        const d = G.heldPlanDecision({ labels: it.labels, events, comments, now: Date.now() });
+        if (!d.start) { console.log(`#${it.number}: not started: ${d.why}`); continue; }
+        console.log(`#${it.number}: ${d.why}; ${args.dry ? 'would dispatch' : 'dispatching'} the ${d.role === 'spec' ? 'spec writer' : 'planner'}`);
+        if (args.dry) continue;
+        await markThenDispatch(it.number, heldPlanBody(it.number, d), 'spec-plan.yml', { issue: String(it.number), role: d.role });
+      } catch (e) { failed++; console.error(`#${it.number}: ${e.message}`); }
+    }
+  }
+  if (failed) throw new Error(`held-plan-sweep: ${failed} issue(s) failed; the next sweep retries them`);
+};
+
+// #2388 (REQ-FLOW-13; left out of #2287): the runs in flight a project pause held, started again by code. Model-free.
+// Asked with --apply, implement.yml's gate holds a fix round, a later attempt, a hand-off, a retry and a slice already
+// In progress while the overlay says `paused: true`, and records each on its slice (recordHeldRun below): the label
+// `ladder-paused` and a resume marker with `held=pause`. Nothing else would start such a run again: a fix round is
+// claimed once per head, and a slice In progress is not dispatched as new. For each open slice with that label whose
+// newest marker of the team is the pause's, this asks the pause again (runMayStart: while the project is paused only
+// incident and security work starts), then resumeRecorded: a run with no PR, and a fix round whose PR is open, is
+// dispatched with its own inputs and the label comes off; a fix round whose PR the watcher closed for the pause
+// waits for the reopening (#2287); one whose PR is merged, gone or was closed by anyone else is dropped, with the
+// reason on the slice. Nothing starts while a usage limit is open (REQ-CB-4): that run would die at once. A usage
+// limit's own record is left to `gate.js ladder-resume`, as before. A slice that fails (a read, a dispatch, a
+// comment) keeps its record, the others are still done, and the sweep fails so the run shows it; the next run
+// retries. --dry prints what it would do. The step of orchestrator.yml's hourly job that runs this is #2517.
+commands['held-run-sweep'] = async () => {
+  if ((await all(repo('/issues?state=open&labels=throttled'))).length) { console.log('held-run-sweep: a throttled issue is open; nothing resumed'); return; }
+  const setting = G.pauseSetting(projectMd());
+  let failed = 0;
+  for (const it of await all(repo('/issues?state=open&labels=ladder-paused'))) {
+    if (it.pull_request) continue;
+    const n = it.number;
+    try {
+      const r = G.parseLadderResume(await all(repo(`/issues/${n}/comments`)));
+      if (!r || !r.held) { console.log(`#${n}: left: ${G.heldRunAction(r).why}`); continue; }
+      const may = await runMayStart(setting, resumeRun(r), n, it, true);
+      if (!may.start) { console.log(`#${n}: held: the project is paused (${may.reason}, REQ-FLOW-13)`); continue; }
+      await resumeRecorded(n, r);
+    } catch (e) { failed++; console.error(`#${n}: ${e.message}`); }
+  }
+  if (failed) throw new Error(`held-run-sweep: ${failed} slice(s) failed; the next sweep retries them`);
 };
 
 commands['repro-run'] = async () => {
@@ -1248,8 +1368,9 @@ commands['template-render'] = async () => {
   // #681: review.yml and security.yml skip the watcher's re-render branches, so this gate gives their verdicts too.
   // A failure fails both (it isn't the reviewed template code, and no model will review it): the PR goes red,
   // never sits pending, and the next daily re-render supersedes it. One exception (`hold`, #1565): an exact render
-  // whose only merges not by the owner are verified green merges on green (lib.js templateMergeGreen) passes both
-  // and fails `template-render`, so it waits for his own approval of the head, at any tier (lib.js tierApprovalStatus).
+  // whose only merges not by the owner are verified green merges on green (lib.js templateMergeGreen), at least one of
+  // them not the build of a core spec he approved (#2281, lib.js templateSpecMerge), passes both and fails
+  // `template-render`, so it waits for his own approval of the head, at any tier (lib.js tierApprovalStatus).
   const render = G.renderBranch(pr, REPO);
   const reviews = async (state, why) => {
     if (!render) return;
@@ -1301,13 +1422,47 @@ commands['template-render'] = async () => {
   // merged is not enough: the template's main has no branch protection. One compare page, at most MAX_MERGES merges
   // read, and one statuses read for each the merge App merged, so the calls stay bounded. A read error, a merge that
   // is neither, or a range too long to check is red, never pending and never held: that code is not known to be
-  // reviewed. This runs before the template's render.js does. A range with verified merges on green gives no template
-  // approval but is no dead end (`held`): once the render is proved exact it waits for his own approval of the head.
+  // reviewed. This runs before the template's render.js does. A verified merge on green carries his approval only as
+  // the build of a core spec he approved (#2281, below). A range with any other gives no template approval but is no
+  // dead end (`held`): once the render is proved exact it waits for his own approval of the head.
   const MAX_MERGES = 30;
   let trust;
   try {
     const prs = {};
     const walk = G.templateChain(range, baseSrc, src, MAX_MERGES + 1);
+    // #2281 (Delmar, 2026-12-20: "A"): a verified merge on green carries his approval when it is the build of a core
+    // spec he approved (lib.js templateSpecMerge). For each merge the App made, this reads what that rule needs and no
+    // more, with the two tokens this job already has: the PR's commits, the files the merge changed (its first parent
+    // compared with it), the boundary list at that parent and, only for the build of a core spec, the spec and its
+    // statuses. A boundary list, a spec or a status list that is not there (a 404, or a 422 for a sha GitHub can't
+    // resolve) is an answer: that merge holds the render, as before. Any other failed read throws, and fails the check.
+    const maybeJson = async (url, token) => {
+      try { return await (await tget(url, token)).json(); } catch (e) { if (/: (?:404|422)$/.test(String(e && e.message))) return null; throw e; }
+    };
+    const textOf = (f) => (f && f.type === 'file' && f.encoding === 'base64' ? Buffer.from(String(f.content || ''), 'base64').toString('utf8') : null);
+    // Design round 1's rev-2 on #2281: the job ends after 10 minutes with no status at all, and one read can take
+    // minutes of retries on a network drop. So these reads stop once 4 minutes of the range check have gone: a merge
+    // left unread holds the render (held, never pending), and the next daily re-render reads it again.
+    const SPEC_READS_MS = 4 * 60 * 1000;
+    const specReadsEnd = Date.now() + SPEC_READS_MS;
+    const specBuild = async (c, f) => {
+      const row = ((range && range.commits) || []).find((x) => x.sha === c);
+      const parent = row && row.parents && row.parents[0] ? row.parents[0].sha : null;
+      const build = { head_ref: f.head && f.head.ref, head_repo: f.head && f.head.repo && f.head.repo.full_name, user: f.user && f.user.login, merged_at: f.merged_at, commits: null, files: null, boundary: null, spec: null, statuses: null };
+      const commits = await (await tget(`repos/${TEMPLATE}/pulls/${f.number}/commits?per_page=100`)).json();
+      build.commits = Array.isArray(commits) ? commits.map((x) => String((x && x.commit && x.commit.message) || '')) : null;
+      if (!/^[0-9a-f]{40}$/.test(String(parent))) return build;
+      const diff = await (await tget(`repos/${TEMPLATE}/compare/${parent}...${c}`)).json();
+      build.files = diff && Array.isArray(diff.files) ? diff.files.map((x) => ({ filename: x.filename, previous_filename: x.previous_filename, status: x.status })) : null;
+      build.boundary = textOf(await maybeJson(`repos/${TEMPLATE}/contents/${G.TEMPLATE_BOUNDARY_FILE}?ref=${parent}`));
+      // Only the build of a core spec can count, so only its spec and that spec's statuses are read.
+      const sb = G.templateSpecBuild(build, TEMPLATE);
+      if (sb.ok && sb.core && sb.specMergeCore) {
+        build.spec = textOf(await maybeJson(`repos/${TEMPLATE}/contents/${G.TEMPLATE_SPEC_FILE}?ref=${sb.spec}`));
+        build.statuses = await maybeJson(`repos/${TEMPLATE}/commits/${sb.spec}/statuses?per_page=100`, process.env.TEMPLATE_STATUS_TOKEN);
+      }
+      return build;
+    };
     // templateRangeTrust refuses a chain over the cap before it looks at `prs`, so nothing is read for one.
     for (const c of walk.chain.length > MAX_MERGES ? [] : walk.chain) {
       const pr0 = (await (await tget(`repos/${TEMPLATE}/commits/${c}/pulls`)).json()).find((p) => p.merge_commit_sha === c && p.merged_at);
@@ -1319,9 +1474,11 @@ commands['template-render'] = async () => {
       if (f.merged_by && f.merged_by.login === G.MERGE_BOT && /^[0-9a-f]{40}$/.test(String(prs[c].head_sha))) {
         if (!process.env.TEMPLATE_STATUS_TOKEN) throw new Error('no TEMPLATE_STATUS_TOKEN to read the template\'s statuses with');
         prs[c].statuses = await (await tget(`repos/${TEMPLATE}/commits/${prs[c].head_sha}/statuses?per_page=100`, process.env.TEMPLATE_STATUS_TOKEN)).json();
+        // #2281: what this merge built, read inside the time budget above; left unread, it holds the render.
+        if (Date.now() < specReadsEnd) prs[c].build = await specBuild(c, f);
       }
     }
-    trust = G.templateRangeTrust({ baseSrc, src, compare: range, prs, owner: OWNER_LOGIN, maxMerges: MAX_MERGES });
+    trust = G.templateRangeTrust({ baseSrc, src, compare: range, prs, owner: OWNER_LOGIN, maxMerges: MAX_MERGES, template: TEMPLATE });
   } catch (e) {
     trust = { ok: false, why: `could not verify the template range: ${String(e.message).slice(0, 100)}` };
   }
@@ -1372,7 +1529,9 @@ commands['template-render'] = async () => {
     console.log(`#${args.pr}: exact render of template ${src.slice(0, 7)}, approval held: ${hold}`);
     return;
   }
-  await setStatus(head, 'template-render', 'success', `Exact render of template ${src.slice(0, 7)} (#${merged.number}, by @${OWNER_LOGIN}) onto main ${pr.base.sha.slice(0, 7)}`);
+  // #2281: whose approval the render carries: his own merges, and the merges on green that are builds of core specs he approved.
+  const by = trust.counted && trust.counted.length ? `${trust.merges - trust.counted.length} of its merges by @${OWNER_LOGIN}, ${trust.counted.length} builds of core specs he approved` : `by @${OWNER_LOGIN}`;
+  await setStatus(head, 'template-render', 'success', `Exact render of template ${src.slice(0, 7)} (#${merged.number}, ${by}) onto main ${pr.base.sha.slice(0, 7)}`);
   await reviews('success', `exact render of template #${merged.number}`);
   console.log(`#${args.pr}: exact render of template ${src.slice(0, 7)} (#${merged.number})`);
 };
@@ -1397,28 +1556,95 @@ commands['slice-check'] = async () => {
   if (act.comment) await gh('POST', repo(`/issues/${args.issue}/comments`), { body: act.comment });
 };
 
-// #1949 (REQ-FLOW-13): may this implement run start while the project is paused (the overlay line `paused: true`)?
-// implement.yml's gate asks before anything else. Prints exactly one line, `start=true reason=<word>` or
-// `start=false reason=<word>`, and exits 0 whatever the verdict; non-zero only on a bad argument or a read that
-// failed, which fails the gate job, so nothing starts. A project that isn't paused, and a run its own inputs show is
-// in flight, are answered with no API call. The decision is lib.js pauseDecision, and this command writes nothing.
-commands['pause-check'] = async () => {
-  if (!/^[0-9]+$/.test(String(args.issue || ''))) throw new Error('pause-check needs --issue <number>');
-  const setting = G.pauseSetting(projectMd());
-  const say = (x) => console.log(`start=${x.start} reason=${x.reason}`);
-  let d = G.pauseDecision({ setting, run: args.run });
-  if (d.start) return say(d);
-  const issue = await gh('GET', repo(`/issues/${args.issue}`));
-  d = G.pauseDecision({ setting, run: args.run, labels: issue.labels });
-  if (d.start) return say(d);
-  // The slice's parent (`Part of #n`): an incident's or a security finding's slices go on with it. Only a parent that
-  // isn't there (404, 410) counts as none; any other error fails the check, since a failed read is never an answer.
+// #2204 (REQ-FLOW-13): may a spec or plan run start on issue n while the project is paused? lib.js planPauseDecision
+// decides, asked with what has been read so far, as pause-check asks pauseDecision below: nothing (a project that
+// isn't paused, and a re-plan, cost no API call), then the issue's labels, then its `Part of #n` parent's. Only a
+// parent that isn't there (404, 410) counts as none; any other error throws, since a failed read is never an answer.
+// known: the issue, when the caller has read it already (the default-plan and held-plan sweeps' lists). It writes
+// nothing.
+async function planMayStart(setting, kind, n, known = null) {
+  let d = G.planPauseDecision({ setting, kind });
+  if (d.start) return d;
+  const issue = known || await gh('GET', repo(`/issues/${n}`));
+  d = G.planPauseDecision({ setting, kind, labels: issue.labels });
+  if (d.start) return d;
   const parent = G.sliceParent(issue.body);
   let parentLabels = [];
   if (parent) {
     try { parentLabels = (await gh('GET', repo(`/issues/${parent}`))).labels; } catch (e) { if (e.status !== 404 && e.status !== 410) throw e; }
   }
-  return say(G.pauseDecision({ setting, run: args.run, labels: issue.labels, parentLabels }));
+  return G.planPauseDecision({ setting, kind, labels: issue.labels, parentLabels });
+}
+
+// #2388 (REQ-FLOW-13): may an implement run start on slice n while the project is paused? lib.js pauseDecision
+// decides, asked with what has been read so far, as planMayStart asks its own decision: nothing (a project that
+// isn't paused costs no API call, and with no hold neither does a run its own inputs show is in flight), then the
+// slice's labels, then its `Part of #n` parent's. Only a parent that isn't there (404, 410) counts as none; any other
+// error throws, since a failed read is never an answer. known: the slice, when the caller has read it already
+// (ladder-resume, and the held-run sweep's list). hold: true when the caller keeps a record of a run it holds, so a
+// run in flight is held (pauseDecision's `hold`). Returns the decision and, once it was read, the slice:
+// { start, reason, issue }. It writes nothing.
+async function runMayStart(setting, run, n, known = null, hold = false) {
+  let d = G.pauseDecision({ setting, run, hold });
+  if (d.start) return d;
+  const issue = known || await gh('GET', repo(`/issues/${n}`));
+  d = G.pauseDecision({ setting, run, labels: issue.labels, hold });
+  if (d.start) return { ...d, issue };
+  // The slice's parent (`Part of #n`): an incident's or a security finding's slices go on with it.
+  const parent = G.sliceParent(issue.body);
+  let parentLabels = [];
+  if (parent) {
+    try { parentLabels = (await gh('GET', repo(`/issues/${parent}`))).labels; } catch (e) { if (e.status !== 404 && e.status !== 410) throw e; }
+  }
+  return { ...G.pauseDecision({ setting, run, labels: issue.labels, parentLabels, hold }), issue };
+}
+
+// #2388: the record of a run in flight that the pause held, on its slice: the team's own resume marker with
+// `held=pause` (lib.js pauseHeldMarker), then the label `ladder-paused`, the pair a usage limit's hold writes
+// (implement.yml). The comment goes first: a marker with no label is found by nothing, and the next held run writes
+// the pair again, while a label with no marker of its own would resume whatever older marker the slice has. A slice
+// that already carries the label and a valid marker has its paused attempt recorded, so nothing is written: a
+// dispatch repeated all through a long pause leaves one comment, and the first run held is the one that starts again.
+// A write that fails fails the command, so the gate job fails and shows it; nothing starts either way.
+async function recordHeldRun(n, issue, implementer, run) {
+  const marker = G.pauseHeldMarker(implementer, run);
+  if (!marker) throw new Error('pause-check --apply: the inputs of the run could not be read, so the held run was not recorded');
+  if ((issue.labels || []).some((l) => l.name === 'ladder-paused')) {
+    const had = G.parseLadderResume(await all(repo(`/issues/${n}/comments`)));
+    if (had) { console.error(`pause-check: #${n} already has a paused attempt recorded (${had.held ? 'held by the project pause' : 'paused by a usage limit'}); nothing written`); return; }
+  }
+  const r = G.pauseRunInputs(run);
+  await gh('POST', repo(`/issues/${n}/comments`), { body: `${marker}\nProject paused (REQ-FLOW-13): ${implementer} ${r.pr ? `fix round on PR #${r.pr}` : `attempt ${r.attempt}`} not started: the project is paused (the overlay's \`paused:\` line). The hourly held-run sweep starts it again, by code, once that line reads \`paused: false\`${r.pr ? ` and PR #${r.pr} is open again` : ''}. Never dispatch it by hand.` });
+  await gh('POST', repo(`/issues/${n}/labels`), { labels: ['ladder-paused'] });
+}
+
+// #1949 (REQ-FLOW-13): may this implement run start while the project is paused (the overlay line `paused: true`)?
+// implement.yml's gate asks before anything else. Prints exactly one line, `start=true reason=<word>` or
+// `start=false reason=<word>`, and exits 0 whatever the verdict; non-zero only on a bad argument or a read that
+// failed, which fails the gate job, so nothing starts. A project that isn't paused, and a run its own inputs show is
+// in flight, are answered with no API call. The decision is lib.js pauseDecision, and asked this way the command
+// writes nothing. #2388: with --apply and --implementer local|claude a run in flight is held instead (reason
+// `in-flight`) and recorded on its slice (recordHeldRun), so the hourly held-run sweep can start it again; a record
+// that can't be written fails the command too. The hold and the record go together: asked with no --apply the answer
+// is the one above, because a run held with no record would have nothing to start it again (design round 1 of #1949).
+// implement.yml's gate asks with no --apply until its line is changed (#2517, a workflow change Delmar merges).
+commands['pause-check'] = async () => {
+  if (!/^[0-9]+$/.test(String(args.issue || ''))) throw new Error('pause-check needs --issue <number>');
+  const setting = G.pauseSetting(projectMd());
+  const say = (x) => console.log(`start=${x.start} reason=${x.reason}`);
+  // --plan new|replan (#2204): the question is a spec or plan run, not an implement run. spec-plan.yml's route asks
+  // it before it starts the spec writer or the planner (planMayStart above). Anything but one of lib.js PLAN_KINDS
+  // is a bad argument: the command fails, so the route job fails and nothing starts.
+  if (args.plan !== undefined) {
+    if (!G.PLAN_KINDS.includes(args.plan)) throw new Error('pause-check --plan needs new or replan');
+    return say(await planMayStart(setting, args.plan, args.issue));
+  }
+  // --apply needs the implementer: it goes into the record. Anything but local or claude is a bad argument, and the
+  // command fails before it reads anything.
+  if (args.apply && !/^(local|claude)$/.test(String(args.implementer || ''))) throw new Error('pause-check --apply needs --implementer local|claude');
+  const d = await runMayStart(setting, args.run, args.issue, null, !!args.apply);
+  if (args.apply && !d.start && d.reason === 'in-flight') await recordHeldRun(Number(args.issue), d.issue, args.implementer, args.run);
+  return say(d);
 };
 
 // Team v2.28.2: an ask label came off an issue. Unassign the owner now if the console made the assignment and

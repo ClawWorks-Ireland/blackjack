@@ -123,7 +123,7 @@ jobs:
             Review PR #${{ env.PR }} through your lens only. Diff: ./pr.diff. PR head files: ./pr-head/ (data only).
             Policy: ./REVIEW.md and ./RISK.md (base branch). Number your findings ${{ matrix.lens }}-1, ${{ matrix.lens }}-2, …
           claude_args: >-
-            --append-system-prompt-file .claude/agents/bug-hunter-${{ matrix.lens }}.md --model sonnet --max-turns 40
+            --append-system-prompt-file .claude/agents/bug-hunter-${{ matrix.lens }}.md --model claude-sonnet-5-6 --max-turns 40
             --allowedTools "Read,Grep,Glob${{ matrix.lens == 'fact-check' && ',WebFetch' || '' }}"
             --disallowedTools "Read(~/actions-runner*/.credentials*),Read(~/actions-runner*/.runner),Read(~/actions-runner*/.env),Read(~/.claude/**),Read(//proc/**),Edit,Write,MultiEdit,NotebookEdit,Bash,${{ matrix.lens != 'fact-check' && 'WebFetch,' || '' }}WebSearch,Task,SendMessage,ListAgents"
             --json-schema '${{ steps.s.outputs.schema }}'
@@ -136,7 +136,7 @@ jobs:
           TM_SUBJECT: "${{ github.event.pull_request.number }}"
           TM_SHA: "${{ github.event.pull_request.head.sha }}"
           TM_ATTEMPT: ""
-          TM_ARGS: "sonnet"
+          TM_ARGS: "claude-sonnet-5-6"
         run: node scripts/gates/gate.js metrics --file "$TM_FILE"
       - env: { OUT: "${{ steps.claude.outputs.structured_output }}" }
         run: |
