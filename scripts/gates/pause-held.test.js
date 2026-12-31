@@ -6,7 +6,7 @@
 // holds those runs. Asked as `gate.js pause-check --implementer <name> --apply`, the gate holds a run in flight and
 // records it on its slice, and the hourly `gate.js held-run-sweep` starts each recorded run again once the overlay
 // reads `paused: false`. `gate.js ladder-resume` goes by the same rules for the record of a usage limit. Asked with
-// no `--apply`, as implement.yml asks until #2517 changes its line, the gate answers as before: a run held with no
+// no `--apply`, as implement.yml asked before #2517 changed its line, the gate answers as before: a run held with no
 // record would have nothing to start it again (design round 1 of #1949).
 //
 // The replay comes first: SecurityClaw#181 (`agent/178-claude`, slice #178) on 2026-12-20, under `paused: true`.
@@ -81,7 +81,7 @@ test('#2388 replay of SecurityClaw#181 under `paused: true`: asked by a caller t
   assert.deepEqual(G.PAUSE_REASONS, ['not-paused', 'in-flight', 'exempt', 'paused', 'pause-line-invalid']);
 });
 
-test('#2388: asked with no hold, as implement.yml asks until #2517, the decision is the one of #1949: a run in flight starts, because a run held with no record has nothing to start it again', () => {
+test('#2388: asked with no hold, as implement.yml asked before #2517, the decision is the one of #1949: a run in flight starts, because a run held with no record has nothing to start it again', () => {
   for (const run of IN_FLIGHT) assert.equal(asToday({ setting: 'true', run, labels: ['slice', 'status:planned'] }), 'true in-flight', run);
   assert.equal(asToday({ setting: 'true', run: NEW, labels: ['slice', 'status:in-progress'] }), 'true in-flight');
   assert.equal(asToday({ setting: 'true', run: NEW, labels: [{ name: 'ladder-paused' }] }), 'true in-flight');
@@ -243,7 +243,7 @@ function gate(st, ...args) {
   });
 }
 
-// The gate of implement.yml as #2517 will have it ask; the hourly sweep; the command of the orchestrator; and what a run printed.
+// The gate of implement.yml as it asks since #2517; the hourly sweep; the command of the orchestrator; and what a run printed.
 const check = (st, n, run, impl = 'claude') => gate(st, 'pause-check', '--issue', String(n), '--run', run, '--implementer', impl, '--apply');
 const sweep = (st) => gate(st, 'held-run-sweep');
 const resume = (st, n) => gate(st, 'ladder-resume', '--issue', String(n));
@@ -269,14 +269,14 @@ test('#2388 replay of SecurityClaw#181 through the commands: asked with no --app
   overlay('paused: true   # Delmar, 2026-12-20\n');
   const st = await stub({ issues: securityClaw() });
   try {
-    // As implement.yml asks until #2517 changes its line, with no --apply: the answer of #1949, and nothing written.
+    // As implement.yml asked before #2517 changed its line, with no --apply: the answer of #1949, and nothing written.
     assert.deepEqual(await gate(st, 'pause-check', '--issue', '178', '--run', FIX_181), { code: 0, out: 'start=true reason=in-flight' });
     assert.deepEqual(st.reqs, [], 'in flight by its inputs: answered with no API call, as before');
     assert.deepEqual(await gate(st, 'pause-check', '--issue', '177', '--run', NEW), { code: 0, out: 'start=true reason=in-flight' });
     assert.deepEqual(st.reqs, ['GET /issues/177'], 'in flight by the state of its slice: one read, as before');
     assert.deepEqual(await gate(st, 'pause-check', '--issue', '179', '--run', NEW), { code: 0, out: 'start=false reason=paused' });
     st.reqs.length = 0;
-    // As the gate asks once #2517 is in: review.yml dispatches the fix round of the head of #181, and the gate asks first.
+    // As the gate asks since #2517: review.yml dispatches the fix round of the head of #181, and the gate asks first.
     assert.deepEqual(await check(st, 178, FIX_181), { code: 0, out: 'start=false reason=in-flight' });
     assert.deepEqual(st.reqs, ['GET /issues/178', 'GET /issues/160', 'POST /issues/178/comments', 'POST /issues/178/labels'], 'the slice, its parent, then the record: the marker before the label');
     assert.equal(st.posted.length, 1);
@@ -580,4 +580,27 @@ test('#2388: the sweep resumes nothing while a usage limit is open, resumes inci
     assert.ok(said(r, '#41: held: the project is paused (in-flight, REQ-FLOW-13)'), r.out);
     assert.equal(st.posted.length, 0, 'a resume writes no comment');
   } finally { st.server.close(); }
+});
+
+// #2517: the two workflow lines that switch this on, which the team's route can't build (publish's workflow guard,
+// #2428), so a bridge PR added them. implement.yml's gate asks with the implementer and --apply, right where #1949's
+// question was, and orchestrator.yml's hourly model-free job runs the sweep after the held-plan sweep. The model is
+// never given the sweep.
+test('#2517: implement.yml\'s gate asks pause-check with --implementer and --apply, and orchestrator.yml runs the held-run sweep in its hourly model-free job, after the held-plan sweep', () => {
+  const wf = (f) => fs.readFileSync(path.join(__dirname, '..', '..', '.github', 'workflows', f), 'utf8');
+  const impl = wf('implement.yml');
+  const gateJob = impl.slice(impl.indexOf('\n  gate:\n'), impl.indexOf('\n  source:\n'));
+  const ask = 'PROJ_PAUSE=$(node scripts/gates/gate.js pause-check --issue "$ISSUE" --run "attempt=$ATTEMPT pr=$FIX_PR handoff_run=$HANDOFF_RUN retry=$RETRY pauses=$PAUSES" --implementer "$IMPL" --apply)';
+  assert.equal(gateJob.split(ask).length, 2, 'the gate job asks once, with the hold and its record');
+  const valid = gateJob.indexOf('[[ "$IMPL" =~ ^(');
+  assert.ok(valid > 0 && valid < gateJob.indexOf(ask), 'after the implementer is validated: it reaches the record');
+  assert.ok(!/gate\.js pause-check(?![^\n]*--apply)/.test(impl), 'no pause-check in implement.yml without --apply');
+  const orch = wf('orchestrator.yml');
+  const job = orch.slice(orch.indexOf('\n  qa-sweep:\n'));
+  const plan = job.indexOf('run: node scripts/gates/gate.js held-plan-sweep');
+  const step = '      - if: success() || failure()\n        env: { GITHUB_TOKEN: "${{ github.token }}" }\n        run: node scripts/gates/gate.js held-run-sweep';
+  assert.ok(plan > 0 && job.indexOf(step) > plan, 'a step of its own after the held-plan sweep, run even if a step before it failed');
+  assert.ok(/permissions: \{[^}]*issues: write[^}]*actions: write/.test(job.slice(0, plan)), 'the job may write the slice and dispatch implement.yml');
+  assert.ok(!orch.slice(0, orch.indexOf('\n  qa-sweep:\n')).includes('held-run-sweep'), 'only the model-free job runs it');
+  assert.ok(!/--allowedTools "[^"]*held-run-sweep/.test(orch), 'never the model\'s to run');
 });

@@ -980,7 +980,7 @@ commands['held-plan-sweep'] = async () => {
 // reason on the slice. Nothing starts while a usage limit is open (REQ-CB-4): that run would die at once. A usage
 // limit's own record is left to `gate.js ladder-resume`, as before. A slice that fails (a read, a dispatch, a
 // comment) keeps its record, the others are still done, and the sweep fails so the run shows it; the next run
-// retries. --dry prints what it would do. The step of orchestrator.yml's hourly job that runs this is #2517.
+// retries. --dry prints what it would do. orchestrator.yml's hourly model-free job runs it after the held-plan sweep (#2517).
 commands['held-run-sweep'] = async () => {
   if ((await all(repo('/issues?state=open&labels=throttled'))).length) { console.log('held-run-sweep: a throttled issue is open; nothing resumed'); return; }
   const setting = G.pauseSetting(projectMd());
@@ -1627,7 +1627,7 @@ async function recordHeldRun(n, issue, implementer, run) {
 // `in-flight`) and recorded on its slice (recordHeldRun), so the hourly held-run sweep can start it again; a record
 // that can't be written fails the command too. The hold and the record go together: asked with no --apply the answer
 // is the one above, because a run held with no record would have nothing to start it again (design round 1 of #1949).
-// implement.yml's gate asks with no --apply until its line is changed (#2517, a workflow change Delmar merges).
+// implement.yml's gate asks with --implementer "$IMPL" --apply (#2517); pause-held.test.js holds its line.
 commands['pause-check'] = async () => {
   if (!/^[0-9]+$/.test(String(args.issue || ''))) throw new Error('pause-check needs --issue <number>');
   const setting = G.pauseSetting(projectMd());

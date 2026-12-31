@@ -212,7 +212,7 @@ test('#1949: the gate of implement.yml asks pause-check first, and anything but 
   const wf = fs.readFileSync(path.join(__dirname, '..', '..', '.github', 'workflows', 'implement.yml'), 'utf8');
   const gateJob = wf.slice(wf.indexOf('\n  gate:\n'), wf.indexOf('\n  source:\n'));
   const at = (s) => { const i = gateJob.indexOf(s); assert.ok(i > 0, `the gate job has: ${s}`); return i; };
-  const ask = at('PROJ_PAUSE=$(node scripts/gates/gate.js pause-check --issue "$ISSUE" --run "attempt=$ATTEMPT pr=$FIX_PR handoff_run=$HANDOFF_RUN retry=$RETRY pauses=$PAUSES")');
+  const ask = at('PROJ_PAUSE=$(node scripts/gates/gate.js pause-check --issue "$ISSUE" --run "attempt=$ATTEMPT pr=$FIX_PR handoff_run=$HANDOFF_RUN retry=$RETRY pauses=$PAUSES" --implementer "$IMPL" --apply)');   // #2517 added the hold's two flags
   // After the inputs are validated (they reach this shell), and before anything that writes or starts.
   assert.ok(at('Validate dispatch inputs') < ask);
   for (const later of ['gate.js slice-check', '--label throttled', 'ladder-paused', 'echo "go=true"', '--add-label status:in-progress']) {

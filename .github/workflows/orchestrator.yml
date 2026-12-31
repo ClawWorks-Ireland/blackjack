@@ -3,7 +3,7 @@
 name: orchestrator
 on:
   schedule:
-    - cron: '7 * * * *'      # hourly, 24x7, in this project's slot of the hour (render.js); the 08:00 Dublin digest hour is checked below (DST-safe)
+    - cron: '1 * * * *'      # hourly, 24x7, in this project's slot of the hour (render.js); the 08:00 Dublin digest hour is checked below (DST-safe)
   issues:
     types: [opened, labeled, closed]   # a team App's label, open or close waits for the hourly sweep (the job's if, #1451, #1494)
   pull_request_target:
@@ -183,3 +183,9 @@ jobs:
       - if: success() || failure()
         env: { GITHUB_TOKEN: "${{ github.token }}" }
         run: node scripts/gates/gate.js held-plan-sweep
+      # A run in flight that implement.yml's gate held for the pause and recorded on its slice (`ladder-paused`, a
+      # resume marker with held=pause) gets no event when the project runs again: start it again with its own inputs,
+      # once the pause lets it (#2388, REQ-FLOW-13; lib.js heldRunAction). No model. Runs even if a step above failed.
+      - if: success() || failure()
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: node scripts/gates/gate.js held-run-sweep
