@@ -2065,6 +2065,20 @@ test('a retry log never prints the error text, which can carry the job token (A7
   assert.doesNotMatch(lib, /log\([^\n]*(message|text)[^\n]*\.slice\(/, 'no log line prints a slice of an error');
 });
 
+test('sweepPaused (#2822, REQ-FLOW-13): a paused project\'s sweep runs no model unless an incident or security issue is open', () => {
+  // 2026-12-29 20:05Z: finance-insights, home-automation and property-search ran their orchestrator's model while
+  // Delmar wanted no model work on them, into the plan's 5-hour limit.
+  const held = G.sweepPaused(G.pauseSetting('paused: true   # REQ-FLOW-13 (#1949): paused by Delmar until goal set 4 is done (#2822)\n'), 0);
+  assert.deepEqual({ run: held.run, kind: held.kind }, { run: false, kind: 'paused' });
+  assert.ok(G.SWEEP_KINDS.includes(held.kind), 'its kind is a sweep kind, for the notice and waste.js');
+  assert.equal(G.sweepPaused('invalid', 0).run, false, 'a line the reader cannot read holds, as the gate does');
+  assert.equal(G.sweepPaused('false', 0), null, 'a running project is judged as always');
+  assert.equal(G.sweepPaused(G.pauseSetting('tier2_cooling_hours: 0\n'), 0), null, 'no pause line is no pause');
+  assert.equal(G.sweepPaused('true', 1), null, 'an open incident or security issue lets the model run');
+  assert.equal(G.sweepPaused('true', null), null, 'an unread count lets the model run: the check never skips blind');
+  assert.equal(G.sweepPaused('true', NaN), null);
+});
+
 test('sweepNeeded: a scheduled sweep runs the model only when something changed (frugality, spec §1.1)', () => {
   const at = (h) => new Date(`2026-12-01T${String(h).padStart(2, '0')}:20:00Z`);   // winter: Dublin = UTC
   const prevStart = '2026-12-01T09:20:00Z';
