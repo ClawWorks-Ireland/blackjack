@@ -1701,7 +1701,7 @@ function templateChain(compare, baseSrc, src, limit) {
  * anything but an array when they were not read. Pure. Returns { ok, why }.
  * Known limit: a workflow in the template can post a status as the gate bot (templatechecks.js judges the workflow
  * runs instead, but GitHub empties a run's PR list once the PR is merged). So this alone is never an approval: a merge
- * on green carries his approval only as the build of a core spec he approved (templateSpecMerge, #2281), and a render
+ * on green carries his approval only as the build of a spec his recorded approval covers (templateSpecMerge), and a render
  * with any other is held for the owner's own approval of the head, at every tier (tierApprovalStatus).
  */
 const TEMPLATE_GREEN_STATUSES = ['security', 'template-review'];
@@ -1724,7 +1724,8 @@ function templateMergeGreen(p, mergeBot = MERGE_BOT) {
 // merged by the spec route as merge on green requires. This builds the half of it that rests on an approval he gave:
 // the build of a core spec, which merge-green.yml merges only after specgate.js has checked his approval of that
 // spec, and whose spec commit carries the record of it. A spec off the core merges there with no approval of his, so
-// it never counts here (A7 sec-1 on #2288 and on #2310, the two earlier builds, which counted it: files under team/
+// it counts only when merge on green checked his approval of its requirement at the merge and recorded it on the PR
+// (#2379), never by itself (A7 sec-1 on #2288 and on #2310, the two earlier builds, which counted it: files under team/
 // that are off the boundary, and every change's fragment, reach each project, and `template-render` success counts
 // there as his approval; REQ-GATE-1, REQ-ROLE-4). A project's tokens read the template's contents, pull requests and
 // statuses, and nothing else (no issue events, no workflow runs), so the rule is what those can show
@@ -1821,6 +1822,44 @@ function templateSpecApproval(statuses, { owner = OWNER, template = '', mergedAt
   return '';
 }
 
+// #2378: the record of his requirement approval (#1954) that a project can read. A core spec that merges under his
+// `requirement-approved` has no `spec-approved` status, and its own record is a comment on the template's issue, which
+// a project's tokens can't read. So the job that checks that approval, right before it merges, writes this line first
+// in the note the merge App posts on the merged PR (scripts/team/mergegreen.js specMergedNote, which calls the writer
+// here): the spec's commit, his login, the issue, the run that recorded his label, and his label event. Since #2379 a
+// spec off the core that such an approval covers gets the same line (its name is from when only a core spec had one).
+const REQUIREMENT_MERGE_RE = /^<!-- core-spec-merged:([0-9a-f]{40}) requirement-approved-by:([A-Za-z0-9-]+) issue:([1-9]\d{0,6}) run:([1-9]\d{0,15}) event:([1-9]\d{0,15}) -->$/;
+/** That line. It throws on a field that would not read back, so a record nobody can read is never written. */
+function requirementMergeMark({ spec, owner, issue, run, event }) {
+  const mark = `<!-- core-spec-merged:${spec} requirement-approved-by:${owner} issue:${issue} run:${run} event:${event} -->`;
+  if (!REQUIREMENT_MERGE_RE.test(mark)) throw new Error('requirement merge record: a field is missing or malformed');
+  return mark;
+}
+
+/**
+ * Does the merged PR carry the merge App's record that the owner's requirement approval covered its spec (#2378)?
+ * notes: the rows of GET /issues/<pr>/comments; issue and spec: the build's; mergedAt: when the PR merged. A record is
+ * a comment by the merge App (the identity that merged it) whose first line is exactly requirementMergeMark's. There
+ * must be one, and each must be for this spec and issue, name the owner, be from the merge or after it (the merge job
+ * posts it once GitHub has merged) and never have been edited: anyone with write access can edit a comment, and it still
+ * shows who first posted it. Anything else refuses (fail closed). Pure. Returns '' or why not.
+ */
+function templateRequirementApproval(notes, { owner = OWNER, issue, spec, mergedAt, mergeBot = MERGE_BOT } = {}) {
+  if (!Array.isArray(notes)) return 'the comments of its PR were not read';
+  const merged = Date.parse(String(mergedAt || ''));
+  if (!Number.isFinite(merged)) return 'its merge time could not be read';
+  const records = notes.filter((c) => c && c.user && c.user.login === mergeBot)
+    .map((c) => ({ c, m: REQUIREMENT_MERGE_RE.exec(String(c.body || '').replace(/\r/g, '').split('\n')[0]) })).filter((x) => x.m);
+  if (!records.length) return `its PR has no record by ${mergeBot} of an approval of its requirement`;
+  for (const { c, m } of records) {
+    if (m[1] !== spec || Number(m[3]) !== issue) return 'the record of a requirement approval on its PR is for another spec or issue';
+    if (m[2] !== owner) return `the record of a requirement approval on its PR does not name @${owner}`;
+    if (!(Date.parse(String(c.created_at || '')) >= merged)) return 'the record of a requirement approval on its PR is not from after the merge';
+    if (c.updated_at !== c.created_at) return 'the record of a requirement approval on its PR was edited';
+  }
+  return '';
+}
+
 /**
  * Is a merge on green a spec build, and does it change the core (#2281)? b: what gate.js read of it: { head_ref,
  * head_repo, user } from pulls/N, `commits` (each commit's message, from pulls/N/commits), `files` (the rows of the
@@ -1855,42 +1894,59 @@ function templateSpecBuild(b, template = '') {
 /**
  * #2281: does a verified merge on green carry the owner's approval of the template, as the spec route gave it?
  * p.build: templateSpecBuild's facts, and for the build of a core spec `spec` (spec.md's text at the commit the
- * trailer names), `statuses` (that commit's) and `merged_at` (the PR's). All of these must hold:
+ * trailer names), `statuses` (that commit's), `merged_at` (the PR's) and `notes` (the PR's comments, read only when
+ * no `spec-approved` status counts, #2378). For a spec off the core, `notes`, and `spec` once a record in them counts
+ * (#2379). For a core spec all of these must hold:
  *  - it is a spec build (templateSpecBuild);
  *  - it changes the core, and the boundary list at its first parent let a core spec merge on green
  *    (`specMergeCore`): then merge-green.yml merged it only after specgate.js had checked his approval of the spec
  *    (his `spec-approved` label, the pointer marker, the run that recorded it), so the merge itself is evidence of it;
  *  - its spec is a build spec for the PR's issue that edits every file the merge changed (templateSpecHead);
- *  - the spec's commit carries the record of his approval as it stood at the merge (templateSpecApproval).
- * A spec build off the core never counts, whatever its spec's commit carries (A7 sec-1 on #2288 and on #2310): the
- * template merges it with no approval of his and checks no label behind a status on it, and a render carries it into
- * every project all the same (a file under team/ that is off the boundary, and every change's fragment, whose text
+ *  - the record of his approval is there: of the spec, on the spec's commit as it stood at the merge
+ *    (templateSpecApproval), or of the requirement it was designed from, in the merge App's note on the PR
+ *    (templateRequirementApproval, #2378). Either is enough, as for merge on green (specgate.js approvalSteps).
+ * A spec build off the core counts only by the second record (#2379): merge on green needs no approval for it, but when
+ * his `requirement-approved` is on its issue it checks that approval by the same rule and writes the same line
+ * (mergegreen.js offCoreApproval). It must be a spec build whose spec is the merge's, as above. A status on its spec's
+ * commit never counts, and without the record nothing does (A7 sec-1 on #2288 and on #2310): the template then merged it
+ * with no approval of his and checked no label behind a status on it, and a render carries it into every project all the same (a file under team/ that is off the boundary, and every change's fragment, whose text
  * goes into the rendered spec). Pure. Returns { ok, why }, with { issue, spec, core } once it is a spec build.
  * Known limits. This is what a project's tokens can read, not the spec gate's whole rule: the label event and the
  * run behind the status, the build commit's message and pusher, the spec's design reviews, and that the merge is the
  * spec byte for byte were merge-green.yml's to check before it merged (specgate.js), and are not checked again. A
  * workflow in the template can post a status as the gate bot, so the status is evidence on top of who merged and of
- * what merge on green checks for a core spec (templateMergeGreen's limit), never proof alone. A core spec merged
- * under a requirement approval (#1954) has no `spec-approved` status and holds the render, as does every spec off
- * the core: both are parts left out of #2281.
+ * what merge on green checks for a core spec (templateMergeGreen's limit), never proof alone. The record of a
+ * requirement approval is the merge App's own comment, which no workflow's token can post, but it is written after the
+ * merge: a spec merged under one whose note was never posted holds the render, as does every spec off the core whose
+ * issue he has not approved.
  */
-function templateSpecMerge(p, { owner = OWNER, template = '' } = {}) {
+function templateSpecMerge(p, { owner = OWNER, template = '', mergeBot = MERGE_BOT } = {}) {
   const b = p && p.build;
   const sb = templateSpecBuild(b, template);
   if (!sb.ok) return sb;
   const s7 = sb.spec.slice(0, 7);
   const said = { issue: sb.issue, spec: sb.spec, core: sb.core };
   const no = (why) => ({ ok: false, ...said, why });
-  if (!sb.core) return no(`its spec ${s7} is off the core, so the template checked no approval of it before the merge`);
-  if (!sb.specMergeCore) return no('the template did not let a core spec merge on green then (boundary.json specMergeCore)');
+  const noted = () => templateRequirementApproval(b.notes, { owner, issue: sb.issue, spec: sb.spec, mergedAt: b.merged_at, mergeBot });
+  if (sb.core && !sb.specMergeCore) return no('the template did not let a core spec merge on green then (boundary.json specMergeCore)');
+  if (!sb.core) {
+    // #2379: only merge on green's own record of his requirement approval counts, never a status on the spec's commit.
+    const nor = noted();
+    if (nor) return no(`its spec ${s7} is off the core, and ${nor}`);
+  }
   const head = templateSpecHead(b.spec);
   if (!head) return no(`its spec ${s7} could not be read`);
   if (head.issue !== sb.issue) return no(`its spec ${s7} is for #${head.issue}, not #${sb.issue}`);
   const off = b.files.find((f) => !head.paths.includes(f.filename));
   if (off) return no(`its spec ${s7} does not edit ${off.filename}, which the merge changed`);
-  const why = templateSpecApproval(b.statuses, { owner, template, mergedAt: b.merged_at });
-  if (why) return no(why);
-  return { ok: true, ...said, why: `the build of #${sb.issue}'s core spec ${s7}, which @${owner} approved` };
+  const what = `the build of #${sb.issue}'s ${sb.core ? 'core ' : ''}spec ${s7}`;
+  if (sb.core) {
+    const why = templateSpecApproval(b.statuses, { owner, template, mergedAt: b.merged_at });
+    if (!why) return { ok: true, ...said, why: `${what}, which @${owner} approved` };
+    const nor = noted();
+    if (nor) return no(`${why}, and ${nor}`);
+  }
+  return { ok: true, ...said, why: `${what}, whose requirement @${owner} approved` };
 }
 
 /**
@@ -1902,7 +1958,7 @@ function templateSpecMerge(p, { owner = OWNER, template = '' } = {}) {
  * merge commit stands for them. `prs`: sha -> { number, merged_by, merge_commit_sha, head_sha, statuses } or null.
  * Returns { ok, why }:
  *  - ok and not `held`: every merge is the owner's, or a verified green merge on green that carries his approval as
- *    the build of a core spec he approved (`counted`: their PR numbers; templateSpecMerge, #2281, from each row's
+ *    the build of a spec his recorded approval covers (`counted`: their PR numbers; templateSpecMerge, #2281, from each row's
  *    `build` and `template`, the template's `owner/repo`), so an exact render carries his template approval;
  *  - ok and `held`: every merge that isn't his is a verified green merge on green (`green`: their PR numbers), and at
  *    least one of them carries no approval of his (`holding`: their PR numbers; `counted`: the ones that do). The
@@ -1929,9 +1985,9 @@ function templateRangeTrust({ baseSrc, src, compare, prs, owner, maxMerges = 30,
     const g = templateMergeGreen(p, mergeBot);
     if (!g.ok) return { ok: false, why: `template #${p.number} (${c.slice(0, 7)}), in the rendered range, is not @${owner}'s merge or a verified merge on green: ${g.why}` };
     green.push(p.number);
-    // #2281: a verified merge on green carries his approval only as the build of a core spec he approved; any other
+    // #2281, #2379: a verified merge on green carries his approval only as the build of a spec his recorded approval covers; any other
     // holds the render, as every merge on green did before.
-    const s = templateSpecMerge(p, { owner, template });
+    const s = templateSpecMerge(p, { owner, template, mergeBot });
     if (s.ok) counted.push(p.number); else holding.push({ number: p.number, why: s.why });
   }
   const merges = walk.chain.length;
@@ -1941,7 +1997,7 @@ function templateRangeTrust({ baseSrc, src, compare, prs, owner, maxMerges = 30,
   }
   if (counted.length) {
     return { ok: true, held: false, merges, green, counted,
-      why: `${merges} template merge(s) since the base: ${merges - counted.length} by @${owner}, ${counted.length} on green as builds of core specs he approved` };
+      why: `${merges} template merge(s) since the base: ${merges - counted.length} by @${owner}, ${counted.length} on green as builds of specs he approved` };
   }
   return { ok: true, held: false, why: `${merges} template merge(s) since the base, all by @${owner}`, merges };
 }
@@ -2426,7 +2482,19 @@ const CLOCK_SWEEP_HOURS = [20];
  * and the workflow's (`failed`: the check itself failed, so the model ran). The orchestrator workflow emits only these
  * as its `sweep-check` notice, and waste.js reads only these back (its SWEEP_KINDS, kept equal by a test).
  */
-const SWEEP_KINDS = ['item', 'run', 'clock', 'unfinished', 'digest', 'unread', 'idle', 'event', 'force', 'failed'];
+const SWEEP_KINDS = ['item', 'run', 'clock', 'unfinished', 'digest', 'unread', 'idle', 'event', 'force', 'failed', 'paused'];
+/**
+ * A paused project's sweep (#2822, REQ-FLOW-13; Delmar, 2026-12-29: "at least not model work"): the orchestrator's model
+ * runs only while an incident or security issue is open. setting: lib.js pauseSetting of the overlay ('true', 'false' or
+ * 'invalid', which holds, as the gate's reader does); exempt: the open issues labelled incident or security, or null when
+ * they could not be read, and then the model runs (sweep-check never skips blind). Returns sweepNeeded's shape when the
+ * sweep is held, or null to judge it as always.
+ */
+function sweepPaused(setting, exempt) {
+  if (setting === 'false') return null;
+  if (exempt === null || exempt === undefined || !(exempt === 0)) return null;
+  return { run: false, kind: 'paused', why: `the project is paused (paused: ${setting}) and no incident or security issue is open` };
+}
 function clockHourPassed(since, now, clockHours = CLOCK_SWEEP_HOURS) {
   // Each hour's start since `since`, newest first (Dublin's offset is whole hours, so a UTC hour's start is a Dublin
   // one). More than a day back always passes one.
@@ -2582,14 +2650,14 @@ function withRetrySync(fn, { netRetries = BACKOFF.netTries, random = Math.random
 }
 
 module.exports = {
-  sweepNeeded, sweepOwnChange, SWEEP_IGNORE_LABELS, SWEEP_LOOPS, CLOCK_SWEEP_HOURS, SWEEP_KINDS,
+  sweepNeeded, sweepOwnChange, SWEEP_IGNORE_LABELS, SWEEP_LOOPS, CLOCK_SWEEP_HOURS, SWEEP_KINDS, sweepPaused,
   withRetrySync, NET_ERR, netReason, scrubAuth, gitAuthEnv,
   retryableCall, withRetry, STALE_CI_CONCLUSIONS, updateConflict,
   digestStamp, ownerUnassign, OWNER_ASK_LABELS, CONSOLE_APP_BOT,
   OWNER, GATE_BOT, MERGE_BOT, REQUIRED_STATUSES, REQUIRED_CHECK,
   parseRiskRules, globToRegExp, tierForPath, riskFloor, effectiveTier,
   parseAutonomyLevel, effectiveLevel, requiredApprovals,
-  ownerApproval, ownerReviewAction, templateApproval, headApproval, tierApprovalStatus, qaLine, closingIssues, qaDispatchDecision, coolingStatus, gitBlobSha, renderMatch, renderDirection, templateChain, templateRangeTrust, templateMergeGreen, TEMPLATE_GREEN_STATUSES, templateSpecMerge, templateSpecBuild, templateSpecApproval, templateSpecHead, templateCoreHits, templateBoundary, templateBuildTrailers, SPEC_BUILD_BRANCH, SPEC_BUILDER, SPEC_APPROVED, TEMPLATE_BOUNDARY_FILE, TEMPLATE_SPEC_FILE, RENDER_BRANCH_PREFIX, renderBranch, waiverCarries,
+  ownerApproval, ownerReviewAction, templateApproval, headApproval, tierApprovalStatus, qaLine, closingIssues, qaDispatchDecision, coolingStatus, gitBlobSha, renderMatch, renderDirection, templateChain, templateRangeTrust, templateMergeGreen, TEMPLATE_GREEN_STATUSES, templateSpecMerge, templateSpecBuild, templateSpecApproval, templateRequirementApproval, requirementMergeMark, REQUIREMENT_MERGE_RE, templateSpecHead, templateCoreHits, templateBoundary, templateBuildTrailers, SPEC_BUILD_BRANCH, SPEC_BUILDER, SPEC_APPROVED, TEMPLATE_BOUNDARY_FILE, TEMPLATE_SPEC_FILE, RENDER_BRANCH_PREFIX, renderBranch, waiverCarries,
   parseWaiveCommands, securityMarker, readSecurityMarker, uniqueFindingIds, inert, securityWaiverState,
   trustedStatuses, fixRoundFrom, FIX_ROUND_MARKER, fixRoundClaimWinner, claimRunLine, claimIsRun, runClaims, fromGateBot, roundCapPlan, roundCapFindings, QA_FIX_MARKER, QA_STUCK_MARKER, QA_LINE_REPLAN_MARKER, ownerChangesPlan, OWNER_CHANGES_MARKER, ROUND_CAP_MARKER, sourceLine, qaCoveredPrs, runnerLost, qaRetryAction, qaReportPlan, qaFence, qaOutputTail, qaSummaryFiles, qaSummaryBlocks, qaSummariesSection, releaseRetryAction, mergeVerdict, guardCommits, guardVerdict, guardPrNumber, revertTrailer, GUARD_MARKER, guardActiveFor,
   pauseSetting, pauseRunInputs, sliceParent, pauseDecision, PAUSE_EXEMPT_LABELS, PAUSE_STARTED_LABELS, PAUSE_REASONS, PLAN_KINDS, planPauseDecision,

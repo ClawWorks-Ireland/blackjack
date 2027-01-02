@@ -69,4 +69,5 @@ scripts/gates/round-cap.test.js
 scripts/gates/runners.test.js
 scripts/gates/slice-check.test.js
 scripts/gates/spec-check.test.js
+scripts/gates/sweep-pause.test.js
 scripts/rollback

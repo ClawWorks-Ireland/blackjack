@@ -388,13 +388,29 @@ async function pureUpdate(prNumber, sha) {
 // Does this sweep need the model (frugality, spec §1.1; G.sweepNeeded, tested)? Prints run=true|false and why= for
 // $GITHUB_OUTPUT. An issue or comment event always runs the model, and so does a read that fails (it never skips
 // blind). --digest true|false: whether the digest is due this run. A forced dispatch (FORCE=true: the watcher's nudge
-// or wake for a stuck item, #781 review) runs the model: nothing changing is why the item is stuck.
+// or wake for a stuck item, #781 review) runs the model: nothing changing is why the item is stuck. Unless the project
+// is paused (#2822, REQ-FLOW-13): then no sweep runs the model, these included, while no incident or security issue is open.
 commands['sweep-check'] = async () => {
   // kind= is one of G.SWEEP_KINDS, never text from an item: the workflow emits it as a notice (#1807).
   const out = (r) => console.log(`run=${r.run}\nkind=${G.SWEEP_KINDS.includes(r.kind) ? r.kind : 'unread'}\nwhy=${String(r.why).replace(/\n/g, ' ').slice(0, 200)}`);
   // A dispatched sweep is judged like a scheduled one: the watcher dispatches the hourly loops GitHub's schedule
   // missed (schedules.js), and a manual one that asks for the digest gets --digest true.
   const SWEEPS = ['schedule', 'workflow_dispatch'];
+  // #2822 (REQ-FLOW-13): a paused project runs no model, an event's, the digest's and a forced dispatch's sweep included
+  // (the watcher forces one for a stuck ask), unless an incident or security issue is open (G.sweepPaused): issues
+  // only, never a PR that carries the label. The overlay is the gates' own reader. An overlay that can't be read, or
+  // an unread count of exempt issues, lets the sweep be judged as always, as a failed check runs the model below.
+  let setting = 'false';
+  try { setting = G.pauseSetting(projectMd()); } catch (e) { console.error(`sweep-check: the overlay is unread, judged as running: ${e.message}`); }
+  if (setting !== 'false') {
+    let exempt = null;
+    try {
+      exempt = 0;
+      for (const l of G.PAUSE_EXEMPT_LABELS) exempt += ((await gh('GET', repo(`/issues?state=open&labels=${l}&per_page=100`))) || []).filter((i) => !i.pull_request).length;
+    } catch (e) { exempt = null; console.error(`sweep-check: the incident and security issues are unread: ${e.message}`); }
+    const p = G.sweepPaused(setting, exempt);
+    if (p) { console.error(`sweep-check: skip: ${p.why}`); return out(p); }
+  }
   if (!SWEEPS.includes(process.env.EV)) return out({ run: true, kind: 'event', why: `a ${process.env.EV || 'manual'} event` });
   if (process.env.FORCE === 'true') return out({ run: true, kind: 'force', why: 'a dispatch that asked for the model (force)' });
   const self = process.env.GITHUB_RUN_ID || null;
@@ -413,6 +429,15 @@ commands['sweep-check'] = async () => {
       // queue doesn't leave the sweep's work undone (#781 review). null while it still runs: then this one runs.
       const job = ((await gh('GET', repo(`/actions/runs/${prev.id}/jobs?per_page=20`))).jobs || []).find((j) => j.name === 'sweep');
       prevConclusion = job ? job.conclusion || null : null;
+      // #2822: a sweep the pause held did no work, so the first sweep after it runs the model ('unfinished'), or what
+      // changed during the pause would wait for the clock sweep. Its `sweep-check` notice says so; a read that fails
+      // leaves the last sweep's result as it was.
+      if (job && prevConclusion === 'success') {
+        try {
+          const notes = await gh('GET', repo(`/check-runs/${job.id}/annotations?per_page=50`));
+          if (Array.isArray(notes) && notes.some((a) => a && a.title === 'sweep-check' && a.message === 'paused')) prevConclusion = 'paused';
+        } catch (e) { console.error(`sweep-check: the last sweep's notices are unread: ${e.message}`); }
+      }
       // One page of each is enough: the check stops at the first change, and only the watcher's three clockwork
       // issues are ignored. A full page of runs that doesn't reach back to prevStart could hide a long run that
       // finished since, so it counts as unread.
@@ -1369,7 +1394,7 @@ commands['template-render'] = async () => {
   // A failure fails both (it isn't the reviewed template code, and no model will review it): the PR goes red,
   // never sits pending, and the next daily re-render supersedes it. One exception (`hold`, #1565): an exact render
   // whose only merges not by the owner are verified green merges on green (lib.js templateMergeGreen), at least one of
-  // them not the build of a core spec he approved (#2281, lib.js templateSpecMerge), passes both and fails
+  // them not the build of a spec his recorded approval covers (#2281, lib.js templateSpecMerge), passes both and fails
   // `template-render`, so it waits for his own approval of the head, at any tier (lib.js tierApprovalStatus).
   const render = G.renderBranch(pr, REPO);
   const reviews = async (state, why) => {
@@ -1423,18 +1448,20 @@ commands['template-render'] = async () => {
   // read, and one statuses read for each the merge App merged, so the calls stay bounded. A read error, a merge that
   // is neither, or a range too long to check is red, never pending and never held: that code is not known to be
   // reviewed. This runs before the template's render.js does. A verified merge on green carries his approval only as
-  // the build of a core spec he approved (#2281, below). A range with any other gives no template approval but is no
+  // the build of a spec his recorded approval covers (#2281, below). A range with any other gives no template approval but is no
   // dead end (`held`): once the render is proved exact it waits for his own approval of the head.
   const MAX_MERGES = 30;
   let trust;
   try {
     const prs = {};
     const walk = G.templateChain(range, baseSrc, src, MAX_MERGES + 1);
-    // #2281 (Delmar, 2026-12-20: "A"): a verified merge on green carries his approval when it is the build of a core
-    // spec he approved (lib.js templateSpecMerge). For each merge the App made, this reads what that rule needs and no
-    // more, with the two tokens this job already has: the PR's commits, the files the merge changed (its first parent
-    // compared with it), the boundary list at that parent and, only for the build of a core spec, the spec and its
-    // statuses. A boundary list, a spec or a status list that is not there (a 404, or a 422 for a sha GitHub can't
+    // #2281 (Delmar, 2026-12-20: "A"): a verified merge on green carries his approval when it is the build of a spec his
+    // recorded approval covers (lib.js templateSpecMerge). For each merge the App made, this reads what that rule needs and
+    // no more, with the two tokens this job already has: the PR's commits, the files the merge changed (its first parent
+    // compared with it) and the boundary list at that parent. Then, for the build of a core spec, that spec's statuses, the
+    // PR's comments when none of those counts (#2378), and the spec; for the build of one off the core, the PR's comments
+    // and, when a record in them counts, the spec (#2379).
+    // A boundary list, a spec or a status list that is not there (a 404, or a 422 for a sha GitHub can't
     // resolve) is an answer: that merge holds the render, as before. Any other failed read throws, and fails the check.
     const maybeJson = async (url, token) => {
       try { return await (await tget(url, token)).json(); } catch (e) { if (/: (?:404|422)$/.test(String(e && e.message))) return null; throw e; }
@@ -1448,19 +1475,31 @@ commands['template-render'] = async () => {
     const specBuild = async (c, f) => {
       const row = ((range && range.commits) || []).find((x) => x.sha === c);
       const parent = row && row.parents && row.parents[0] ? row.parents[0].sha : null;
-      const build = { head_ref: f.head && f.head.ref, head_repo: f.head && f.head.repo && f.head.repo.full_name, user: f.user && f.user.login, merged_at: f.merged_at, commits: null, files: null, boundary: null, spec: null, statuses: null };
+      const build = { head_ref: f.head && f.head.ref, head_repo: f.head && f.head.repo && f.head.repo.full_name, user: f.user && f.user.login, merged_at: f.merged_at, commits: null, files: null, boundary: null, spec: null, statuses: null, notes: null };
       const commits = await (await tget(`repos/${TEMPLATE}/pulls/${f.number}/commits?per_page=100`)).json();
       build.commits = Array.isArray(commits) ? commits.map((x) => String((x && x.commit && x.commit.message) || '')) : null;
       if (!/^[0-9a-f]{40}$/.test(String(parent))) return build;
       const diff = await (await tget(`repos/${TEMPLATE}/compare/${parent}...${c}`)).json();
       build.files = diff && Array.isArray(diff.files) ? diff.files.map((x) => ({ filename: x.filename, previous_filename: x.previous_filename, status: x.status })) : null;
       build.boundary = textOf(await maybeJson(`repos/${TEMPLATE}/contents/${G.TEMPLATE_BOUNDARY_FILE}?ref=${parent}`));
-      // Only the build of a core spec can count, so only its spec and that spec's statuses are read.
+      // Nothing else can count: a merge that is no spec build, or a core one from when none merged on green.
       const sb = G.templateSpecBuild(build, TEMPLATE);
-      if (sb.ok && sb.core && sb.specMergeCore) {
-        build.spec = textOf(await maybeJson(`repos/${TEMPLATE}/contents/${G.TEMPLATE_SPEC_FILE}?ref=${sb.spec}`));
-        build.statuses = await maybeJson(`repos/${TEMPLATE}/commits/${sb.spec}/statuses?per_page=100`, process.env.TEMPLATE_STATUS_TOKEN);
+      if (!sb.ok || (sb.core && !sb.specMergeCore)) return build;
+      // A status on a spec off the core proves nothing (no one checked the label behind it), so it is not read.
+      if (sb.core) build.statuses = await maybeJson(`repos/${TEMPLATE}/commits/${sb.spec}/statuses?per_page=100`, process.env.TEMPLATE_STATUS_TOKEN);
+      // #2378: with no `spec-approved` status that counts, the spec may have merged under his requirement approval,
+      // which the merge App's note on the PR records; for a spec off the core that record is the only one (#2379). A PR's
+      // comments are read with pull-requests: read, which this token has. A failed read of them (a permission it turns
+      // out to lack included) leaves them unread, so that merge holds the render, as before #2378: it never passes one,
+      // and never turns every re-render red.
+      if (!sb.core || G.templateSpecApproval(build.statuses, { owner: OWNER_LOGIN, template: TEMPLATE, mergedAt: build.merged_at })) {
+        try {
+          build.notes = await (await tget(`repos/${TEMPLATE}/issues/${f.number}/comments?per_page=100`)).json();
+        } catch (e) { console.log(`template #${f.number}: its comments could not be read (${String(e && e.message).slice(0, 80)}), so it holds the render`); }
       }
+      // Most builds off the core have no record: they hold the render whatever their spec says, so it is not read.
+      if (!sb.core && G.templateRequirementApproval(build.notes, { owner: OWNER_LOGIN, issue: sb.issue, spec: sb.spec, mergedAt: build.merged_at })) return build;
+      build.spec = textOf(await maybeJson(`repos/${TEMPLATE}/contents/${G.TEMPLATE_SPEC_FILE}?ref=${sb.spec}`));
       return build;
     };
     // templateRangeTrust refuses a chain over the cap before it looks at `prs`, so nothing is read for one.
@@ -1529,8 +1568,9 @@ commands['template-render'] = async () => {
     console.log(`#${args.pr}: exact render of template ${src.slice(0, 7)}, approval held: ${hold}`);
     return;
   }
-  // #2281: whose approval the render carries: his own merges, and the merges on green that are builds of core specs he approved.
-  const by = trust.counted && trust.counted.length ? `${trust.merges - trust.counted.length} of its merges by @${OWNER_LOGIN}, ${trust.counted.length} builds of core specs he approved` : `by @${OWNER_LOGIN}`;
+  // #2281, #2379: whose approval the render carries: his own merges, and the merges on green that are builds of specs he
+  // approved, each by itself or by its requirement.
+  const by = trust.counted && trust.counted.length ? `${trust.merges - trust.counted.length} of its merges by @${OWNER_LOGIN}, ${trust.counted.length} builds of specs he approved` : `by @${OWNER_LOGIN}`;
   await setStatus(head, 'template-render', 'success', `Exact render of template ${src.slice(0, 7)} (#${merged.number}, ${by}) onto main ${pr.base.sha.slice(0, 7)}`);
   await reviews('success', `exact render of template #${merged.number}`);
   console.log(`#${args.pr}: exact render of template ${src.slice(0, 7)} (#${merged.number})`);

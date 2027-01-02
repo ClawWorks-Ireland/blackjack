@@ -20,6 +20,7 @@ permissions:
   pull-requests: read
   actions: write
   statuses: read
+  checks: read   # #2822: sweep-check reads the last sweep's `paused` notice (a check run's annotations)
 jobs:
   sweep:
     # Only Delmar's comments start a sweep (answers to needs-human, `re-slice`/`take over` on a PR),
@@ -71,13 +72,13 @@ jobs:
           cat w.out >> "$GITHUB_OUTPUT"
           # Frugality (spec §1.1): a scheduled or dispatched sweep runs the model only if something changed since the last
           # one, or the digest or the daily clock sweep (20:00 Dublin, #1616) is due (gate.js sweep-check; lib.js sweepNeeded, tested). Events and
-          # forced dispatches always run. If the check itself fails, the model runs: it never skips blind.
+          # forced dispatches always run, unless the project is paused (#2822, REQ-FLOW-13). If the check itself fails, the model runs: it never skips blind.
           if SC=$(node scripts/gates/gate.js sweep-check --digest "$(sed -n 's/^digest=//p' w.out)"); then
             printf '%s\n' "$SC" >> "$GITHUB_OUTPUT"
             # Why the model ran, kept as a notice the watcher's waste split reads (waste.js sweepKind, #1807): only a
             # fixed word of lib.js SWEEP_KINDS, never the reason's text, which can carry an issue number or run name.
             KIND=$(printf '%s\n' "$SC" | sed -n 's/^kind=//p')
-            case "$KIND" in item|run|clock|unfinished|digest|unread|idle|event|force) echo "::notice title=sweep-check::$KIND" ;; esac
+            case "$KIND" in item|run|clock|unfinished|digest|unread|idle|event|force|paused) echo "::notice title=sweep-check::$KIND" ;; esac
           else
             echo "::warning::sweep-check failed; running the model"; echo "run=true" >> "$GITHUB_OUTPUT"; echo "::notice title=sweep-check::failed"
           fi
